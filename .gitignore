@@ -1,0 +1,15 @@
+# 業務の情報が入るもの
+settings.json
+*settings*.json
+output/
+backup/
+*.ear
+*.war
+
+# 自動で作られるもの
+sample/
+__pycache__/
+*.tmp
+build/
+dist/
+*.spec
