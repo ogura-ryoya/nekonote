@@ -1,0 +1,7 @@
+{
+  "name": "いい感じにパスをコピー",
+  "description": "Ctrl+Shift+C でコピーしたパスを、チャットに貼りやすい形に整える",
+  "entry": "tool.pyw",
+  "icon": "copy",
+  "order": 20
+}

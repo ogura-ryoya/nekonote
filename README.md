@@ -6,7 +6,8 @@
 
 | ツール | できること | 説明 |
 |---|---|---|
-| EAR 一括作成 | 元の EAR から、拠点・環境・サイトごとの EAR をまとめて作る | [README](tools/ear_builder/README.md) |
+| EAR 一括作成 | 元の EAR から、拠点・環境・用途ごとの EAR をまとめて作る | [README](tools/ear_builder/README.md) |
+| いい感じにパスをコピー | `Ctrl+Shift+C` でコピーしたパスを、チャットに貼りやすい形に整える | [README](tools/path_copy/README.md) |
 
 ## 必要なもの
 
@@ -63,4 +64,5 @@ class Tool(ttk.Frame):
 ```
 python -m unittest
 python -m unittest discover -s tools/ear_builder
+python -m unittest discover -s tools/path_copy
 ```

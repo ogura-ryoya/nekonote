@@ -19,6 +19,7 @@ if ROOT not in sys.path:  # 単独で開いたときも、猫の手の共通の�
     sys.path.append(ROOT)
 
 import ear_core as core
+import ear_keep
 import ear_make
 import ear_view
 import ear_worker
@@ -51,11 +52,14 @@ class CheckTree(ttk.Treeview):
 
     行の番号は「r＋元の順番」、ファイルの番号は「f:＋パス」。直す必要がある行は、すぐ下に知らせの行（e＋元の順番）を出す。
     on_reorder を渡すと、ドラッグで並べ替えられる。on_open は、行かファイルをダブルクリックしたとき。
+    左がこの一覧（名前）、右が side（中身）。同じ行を持ち、縦は一緒に、横は別々に動く。
     ファイルの開閉は、左の三角のボタンで行う。中の行を見ている間は、そのファイルの行（head）を一番上に出しておく。
     """
 
-    def __init__(self, parent, columns, zoom, on_toggle, on_reorder=None, on_status=None, on_open=None):
-        super().__init__(parent, columns=[c[0] for c in columns], show="tree")
+    def __init__(self, parent, zoom, titles, on_toggle, on_reorder=None, on_status=None, on_open=None):
+        self.split = ear_view.Split(parent, zoom, titles, lambda across: max(min(180 * zoom, across * .6), across * .38),
+                                    "真ん中の柱をドラッグすると幅が変わり、ダブルクリックで元に戻ります。")
+        super().__init__(self.split.holes[0], show="tree")
         self.zoom, self.on_toggle, self.on_reorder = zoom, on_toggle, on_reorder
         self.on_status = on_status or (lambda text: None)
         self.on_open = on_open or (lambda: None)
@@ -69,31 +73,34 @@ class CheckTree(ttk.Treeview):
             ("Treeitem.image", {"side": "left", "sticky": ""}), ("Treeitem.text", {"side": "left", "sticky": ""})]})])
         style.configure("Check.Treeview", rowheight=round(28 * zoom), indent=round(14 * zoom))
         self.configure(style="Check.Treeview")
-        self.column("#0", width=round(270 * zoom), stretch=True)
-        self.widths = {"#0": 270, **dict(columns)}
-        for key, width in columns:
-            self.column(key, width=round(width * zoom), stretch=True)
-        self.fitted = 0  # 列の幅を合わせたときの、一覧の幅
-        self.bind("<Configure>", self._fit)
-        self.tag_configure("file", background=look.RAISED)
-        self.tag_configure("disabled", foreground=look.OFF)
-        self.tag_configure("bad", foreground=look.BAD)
-        self.tag_configure("dragging", background=look.PICKED)
-        self.head = ttk.Treeview(self, columns=[c[0] for c in columns], show="tree", height=1, style="Check.Treeview",
-                                 selectmode="none", takefocus=0)
-        self.head.tag_configure("file", background=look.RAISED)
+        self.side = ttk.Treeview(self.split.holes[1], columns=("value",), show="", style="Check.Treeview", selectmode="none", takefocus=0)
+        self.longest = {self: 0, self.side: 0}  # 一番長い中身の幅。入りきらないときは、横に動かして見る
+        self.font = tkfont.Font(font=style.lookup("Check.Treeview", "font") or "TkDefaultFont")
+        self.head = ttk.Treeview(self, show="tree", height=1, style="Check.Treeview", selectmode="none", takefocus=0)
+        self.side_head = ttk.Treeview(self.side, columns=("value",), show="", height=1, style="Check.Treeview",
+                                      selectmode="none", takefocus=0)
+        self.heads = {self: self.head, self.side: self.side_head}
+        for tree, head in self.heads.items():
+            for t in (tree, head):
+                t.tag_configure("file", background=look.RAISED)
+                t.column("#0" if tree is self else "value", stretch=False)
+            tree.tag_configure("disabled", foreground=look.OFF)
+            tree.tag_configure("bad", foreground=look.BAD)
+            tree.tag_configure("dragging", background=look.PICKED)
+            tree.bind("<Configure>", lambda e, t=tree: self._widen(t))
         self.stuck = None  # head に出しているファイル
         self.bind("<<TreeviewSelect>>", lambda e: self._together())
-        self.line = tk.Frame(self, bg=look.MAIN, height=max(3, round(3 * zoom)))
+        self.lines = [tk.Frame(t, bg=look.MAIN, height=max(3, round(3 * zoom))) for t in self.heads]
         self.press = self.drop = None
         self.dragging = False
         # 連続クリックもすべて自分で数える（標準のままだと、3 回目の 1 クリックもダブルクリック扱いになる）
         for name in ("<ButtonPress-1>", "<Double-1>", "<Triple-1>", "<Quadruple-1>"):
-            self.bind(name, self._press)
-            self.head.bind(name, self._press)
+            for t in (*self.heads, *self.heads.values()):
+                t.bind(name, self._press)
         self.last_click = None
-        self.bind("<B1-Motion>", self._motion)
-        self.bind("<ButtonRelease-1>", self._release)
+        for t in self.heads:
+            t.bind("<B1-Motion>", self._motion)
+            t.bind("<ButtonRelease-1>", self._release)
         self.bind("<Escape>", self._cancel)
         self.bind("<space>", self._space)
         self.bind("<Up>", lambda e: self._walk(-1))
@@ -105,14 +112,41 @@ class CheckTree(ttk.Treeview):
             self.bind(name, lambda e: self.after_idle(self._again))
         self.head.bind("<Motion>", lambda e: self._hover(e))
         self.head.bind("<Leave>", lambda e: self._hover(None))
-        self.head.bind("<MouseWheel>", lambda e: (self.yview_scroll(-1 if e.delta > 0 else 1, "units"), "break")[1])
+        for tree, head in self.heads.items():
+            head.bind("<MouseWheel>", lambda e: (self.yview_scroll(-1 if e.delta > 0 else 1, "units"), "break")[1])
+            for t in (tree, head):
+                t.bind("<Shift-MouseWheel>", lambda e, t=tree: self._slide(t, "scroll", round(-e.delta / 120), "units"))
         look.tip(self, self._hint)
         look.tip(self.head, self._hint)
 
-    def attach(self, bar):
-        """スクロールバーとつなぐ。"""
-        bar.configure(command=self.yview)
-        self.configure(yscrollcommand=lambda first, last: (bar.set(first, last), self._stick()))
+    def lay(self, area):
+        """縦のスクロールバーを付けて、area いっぱいに置く。"""
+        ys = ttk.Scrollbar(area, command=self.yview)
+
+        def moved(first, last):
+            ys.set(first, last)
+            for t in self.heads:
+                if t.yview()[0] != float(first):
+                    t.yview_moveto(first)
+            self._stick()
+
+        for i, (tree, head) in enumerate(self.heads.items()):
+            tree.configure(yscrollcommand=moved)
+            self.split.put(i, tree, head.xview_moveto)
+            self.split.bars[i].configure(command=lambda *a, t=tree: self._slide(t, *a))
+        ys.pack(side="right", fill="y")
+        self.split.pack(fill="both", expand=True)
+
+    def _slide(self, tree, how, much, unit=None):
+        """片方だけを横に動かす。標準の 1 目盛りは 1 ピクセルしかないので、広げる。"""
+        if unit == "units":
+            much = int(much) * round(60 * self.zoom)
+        tree.xview(how, much, *([unit] if unit else ()))
+        return "break"
+
+    def _both(self, item, **options):
+        for t in self.heads:
+            t.item(item, **options)
 
     def _together(self):
         """行と、そのすぐ下の知らせは、いつも一緒に選ばれているようにする。"""
@@ -120,6 +154,7 @@ class CheckTree(ttk.Treeview):
         both = [x for i in self.picked() for x in (i, *(() if i.startswith("f:") else self.get_children(i)))]
         if set(both) != set(now):
             self.selection_set(both)
+        self.side.selection_set(both)
         self._stick()
 
     def _stick(self):
@@ -129,15 +164,18 @@ class CheckTree(ttk.Treeview):
             f = self.parent(f)
         self.stuck = f if f != first else None
         if not self.stuck:
-            self.head.place_forget()
+            for head in self.heads.values():
+                head.place_forget()
             return
-        if not self.head.exists(f):
-            self.head.delete(*self.head.get_children())
-            self.head.insert("", "end", iid=f)
-        self.head.item(f, **{k: self.item(f, k) for k in ("text", "image", "values", "tags")})
-        self.head.selection_set(*([f] if f in self.selection() else []))
         _, y, _, tall = self.bbox(first)
-        self.head.place(x=0, y=0, relwidth=1, height=y + tall)
+        for tree, head in self.heads.items():
+            if not head.exists(f):
+                head.delete(*head.get_children())
+                head.insert("", "end", iid=f)
+            head.item(f, **{k: tree.item(f, k) for k in ("text", "image", "values", "tags")})
+            head.selection_set(*([f] if f in self.selection() else []))
+            head.place(x=0, y=0, relwidth=1, height=y + tall)
+            head.xview_moveto(tree.xview()[0])
 
     def reveal(self, item):
         """行が見えるように動かす。上に出しているファイルの行に隠れるときは、もう 1 行動かす。"""
@@ -148,17 +186,12 @@ class CheckTree(ttk.Treeview):
 
     def _at(self, event):
         """マウスの下の行。"""
-        return self.stuck or "" if event.widget is self.head else self.identify_row(event.y)
+        return self.stuck or "" if event.widget in self.heads.values() else event.widget.identify_row(event.y)
 
-    def _fit(self, event):
-        """列を一覧の幅に収める。狭いときも、名前は読める幅を残す。"""
-        if abs(event.width - self.fitted) < 3:
-            return
-        self.fitted, room = event.width, event.width - 4
-        name = max(min(180 * self.zoom, room * .6), room * self.widths["#0"] / sum(self.widths.values()))
-        for tree in (self, self.head):
-            tree.column("#0", width=int(name))
-            tree.column("value", width=int(room - name))
+    def _widen(self, tree):
+        """列の幅を決める。一番長いものが最後まで入る幅にし、短いときは枠いっぱいにする。"""
+        for t in (tree, self.heads[tree]):
+            t.column("#0" if tree is self else "value", width=max(tree.winfo_width(), self.longest[tree]))
 
     def _icon(self, kind, arrow, sign, hot=""):
         """チェック（kind）、開閉の印（arrow）、種類のアイコン（sign）を並べた絵。背景は透明。hot は、マウスの下にあるほう。"""
@@ -196,7 +229,7 @@ class CheckTree(ttk.Treeview):
         """押した場所：arrow（開閉）、check（チェック）、それ以外は空。"""
         tree, item = event.widget, self._at(event)
         box = tree.bbox(item) if item else None
-        if not box or tree.identify_column(event.x) != "#0":
+        if not box or tree not in (self, self.head) or tree.identify_column(event.x) != "#0":
             return ""
         left, y = event.x, box[1] + box[3] // 2  # 印の少し上や下でも、押したことにする
         if "image" not in tree.identify_element(left, y):
@@ -209,7 +242,7 @@ class CheckTree(ttk.Treeview):
         return "arrow" if x <= self.arrow_w and item.startswith("f:") else ""
 
     def _open(self, f, value):
-        self.item(f, open=value)
+        self._both(f, open=value)
         kind, _ = self.kinds[f]
         self.kinds[f] = kind, "open" if value else "closed"
         self._show(f)
@@ -225,7 +258,7 @@ class CheckTree(ttk.Treeview):
         for f in self.get_children():
             self._open(f, bool(self.item(f, "open")))
             for r in self.get_children(f):  # 知らせは、いつも出しておく
-                self.item(r, open=True)
+                self._both(r, open=True)
 
     def picked(self):
         """選んでいる行とファイル。知らせの行は、その上の行のこととみなす。"""
@@ -234,9 +267,13 @@ class CheckTree(ttk.Treeview):
     def _row(self, item):
         return self.parent(item) if item.startswith("e") else item
 
+    def _seen(self):
+        """上から順の、ファイルと行。折りたたんだ中と、知らせの行は除く。"""
+        return [x for f in self.get_children() for x in (f, *(self.get_children(f) if self.item(f, "open") else ()))]
+
     def _walk(self, step):
-        """上下の矢印キー。知らせの行は飛ばす。"""
-        rows = [x for f in self.get_children() for x in (f, *(self.get_children(f) if self.item(f, "open") else ()))]
+        """上下の矢印キー。"""
+        rows = self._seen()
         if rows:
             now = self._row(self.focus() or "")
             to = rows[max(0, min(rows.index(now) + step, len(rows) - 1))] if now in rows else rows[0]
@@ -271,18 +308,32 @@ class CheckTree(ttk.Treeview):
     def fill(self, rules, checked, places):
         """rules を表示する。checked は行ごとのチェックの一覧。閉じたファイルは閉じたままにする。"""
         closed = {f for f in self.get_children() if not self.item(f, "open")}
-        self.delete(*self.get_children())
-        self.bad, self.signs = {}, {}
+        for t in self.heads:
+            t.delete(*t.get_children())
+        self.bad, self.signs, names, shown = {}, {}, [""], [""]
+
+        def add(parent, iid, name, value, **options):
+            self.insert(parent, "end", iid=iid, text=name, **options)
+            self.side.insert(parent, "end", iid=iid, values=(value,), **options)
+
         for i, r in enumerate(rules):
             f = "f:" + r["file"]
             target, text, self.bad[i] = ear_view.describe(r, places)
+            text = core.clip(text)
+            names += [r["file"].rpartition("/")[2], target]
+            shown += [r["file"].rpartition("/")[0], text, "⚠ " + self.bad[i]]
             self.signs[i] = {core.PICK: "list", core.XML: "edit", core.PROP: "edit"}.get(r["type"], "warn")
             if not self.exists(f):
                 folder, _, name = r["file"].rpartition("/")
-                self.insert("", "end", iid=f, text=" " + name, values=(folder,), open=f not in closed, tags=("file",))
-            self.insert(f, "end", iid=f"r{i}", text=" " + target, values=(text,), open=True)
+                add("", f, " " + name, folder, open=f not in closed, tags=("file",))
+            add(f, f"r{i}", " " + target, text, open=True)
             if self.bad[i] and (checked[i] or not self.on_reorder):
-                self.insert(f"r{i}", "end", iid=f"e{i}", values=("⚠ " + self.bad[i],), tags=("bad",))
+                add(f"r{i}", f"e{i}", "", "⚠ " + self.bad[i], tags=("bad",))
+        # 名前の左には、チェックやアイコンの絵と、字下げがある
+        self.longest = {self: max(map(self.font.measure, names)) + self.check_x + self.mark_w + round(80 * self.zoom),
+                        self.side: max(map(self.font.measure, shown)) + round(24 * self.zoom)}
+        for t in self.heads:
+            self._widen(t)
         self.marks(checked)
 
     def marks(self, checked):
@@ -294,7 +345,7 @@ class CheckTree(ttk.Treeview):
                 on.append(c)
                 self.kinds[r] = "on" if c else "off", ""
                 self._show(r)
-                self.item(r, tags=(("bad",) if self.bad[int(r[1:])] else ()) if c else ("disabled",))
+                self._both(r, tags=(("bad",) if self.bad[int(r[1:])] else ()) if c else ("disabled",))
             self.kinds[f] = "on" if all(on) else "part" if any(on) else "off", ""
             self._open(f, bool(self.item(f, "open")))
 
@@ -315,7 +366,8 @@ class CheckTree(ttk.Treeview):
             parent = self.parent(i)
             mates, to = self.get_children(parent), self.index(i) + step
             if 0 <= to < len(mates) and mates[to] not in chosen:
-                self.move(i, parent, to)
+                for t in self.heads:
+                    t.move(i, parent, to)
         self.on_reorder()
 
     def _space(self, event):
@@ -325,7 +377,7 @@ class CheckTree(ttk.Treeview):
 
     def _press(self, event):
         self.focus_set()
-        item, held = self._row(self._at(event)), event.widget is self.head
+        item, held = self._row(self._at(event)), event.widget in self.heads.values()
         self.press = None
         zone = self._zone(event) if item else ""
         last, self.last_click = self.last_click, None
@@ -352,8 +404,11 @@ class CheckTree(ttk.Treeview):
             (self.selection_remove if item in self.selection() else self.selection_add)(*both)
             self.focus(item)
             return "break"
-        if event.state & 0x1 and not held:  # Shift を押しながらの選択は、標準の動きに任せる
-            return None
+        rows, start = self._seen(), self._row(self.focus() or "")
+        if event.state & 0x1 and not held and start in rows:  # Shift を押しながら：最後に押した行から、そこまで
+            a, b = sorted((rows.index(start), rows.index(item)))
+            self.selection_set(rows[a:b + 1])
+            return "break"
         self.selection_set(item)
         self.focus(item)
         return "break"
@@ -373,8 +428,9 @@ class CheckTree(ttk.Treeview):
                 return "break"
             self.dragging = True
             self.last_click = None
-            self.configure(cursor="fleur")
-            self.item(item, tags=("dragging",))
+            for t in self.heads:
+                t.configure(cursor="fleur")
+            self._both(item, tags=("dragging",))
         edge = 24 * self.zoom
         if event.y < edge * 2:
             self.yview_scroll(-1, "units")
@@ -390,13 +446,15 @@ class CheckTree(ttk.Treeview):
             top, bottom = spans[i]
             if event.y > (top + bottom) / 2:
                 self.drop, at = i + 1, bottom
-        self.line.place(x=0, y=at - self.line.winfo_reqheight() // 2, relwidth=1)
+        for line in self.lines:
+            line.place(x=0, y=at - line.winfo_reqheight() // 2, relwidth=1)
         self.on_status(f"「{self.item(item, 'text').strip()}」を移動中です。青い線の位置に入ります。Esc で取り消せます。")
         return "break"
 
     def _finish(self):
-        self.line.place_forget()
-        self.configure(cursor="")
+        for t, line in zip(self.heads, self.lines):
+            line.place_forget()
+            t.configure(cursor="")
         self.on_status("")
         self.press, self.dragging = None, False
 
@@ -406,7 +464,9 @@ class CheckTree(ttk.Treeview):
             return
         item, drop = self.press[0], self.drop
         self._finish()
-        self.move(item, self.parent(item), drop - (self.index(item) < drop))
+        parent, to = self.parent(item), drop - (self.index(item) < drop)
+        for t in self.heads:
+            t.move(item, parent, to)
         self.selection_set(item)
         self.on_reorder()
 
@@ -472,12 +532,8 @@ class DetectDialog(Dialog):
         ttk.Label(self.body, textvariable=self.info).pack(anchor="w", pady=6)
         area = ttk.Frame(self.body)
         area.pack(fill="both", expand=True)
-        self.tree = CheckTree(area, (("value", 440),),
-                              parent.zoom, self._toggle, on_open=self._look)
-        bar = ttk.Scrollbar(area)
-        self.tree.attach(bar)
-        bar.pack(side="right", fill="y")
-        self.tree.pack(fill="both", expand=True)
+        self.tree = CheckTree(area, parent.zoom, ("変える場所", "変更内容"), self._toggle, on_open=self._look)
+        self.tree.lay(area)
         self.fixed = parent.px(880), parent.px(520)
         self.search()
 
@@ -613,6 +669,7 @@ class Tool(ttk.Frame):
         look.apply(self)
         self.zoom = max(1.0, self.winfo_fpixels("1i") / 96)
         self.settings_path = os.path.join(data, "settings.json")
+        self.keep = os.path.join(os.path.abspath(data), "控え")  # 上書きする前の EAR を置くフォルダ
         self.settings = core.default_settings()
         if os.path.exists(self.settings_path):  # 読めないときは、上書きを防ぐため、画面を作らずに止める
             try:
@@ -623,7 +680,7 @@ class Tool(ttk.Frame):
         self.files = self.stamp = None  # 元の EAR の中の設定ファイルと、その目印
         self.place = ""  # 元の EAR の拠点名
         self.engine = ear_worker.Engine()
-        self.working = self.creating = False
+        self.working, self.creating = False, ""  # creating は、EAR を書いている間の処理の名前（作成、入れ替え）
         self.task = self.drawing = None
         self.pending = self.poll_job = self.foot_job = self.draw_job = self.look_job = self.first_job = None
         self.looks_at, self.looked = None, queue.Queue()
@@ -653,18 +710,12 @@ class Tool(ttk.Frame):
         return round(n * self.zoom)
 
     def _fill_head(self):
-        """一番上の段に、「記録」と「本番あり」を、要るときだけ出す。"""
-        line = self.head
-        line.items = [(self.tabs, self.px(16), False)]
-        if self.made:
-            line.items.append((self.log_button, self.px(8), False))
+        """「本番あり」を、要るときだけ「作成」のすぐ左に出す。"""
         if any(env == "本番" for env, _, _ in self.jobs()):
-            line.items.append((self.real, self.px(12), "always"))
-        line.items.append((self.go, 0, "always"))
-        for w in (self.log_button, self.real):
-            if all(w is not item[0] for item in line.items):
-                w.place_forget()
-        line.again()
+            self.real.pack(side="right", padx=(0, self.px(12)))
+        else:
+            self.real.pack_forget()
+        self.head.again()
 
     # ---- 画面の組み立て
     def _path(self, parent, sign, name, var, command):
@@ -682,7 +733,6 @@ class Tool(ttk.Frame):
         line.pack(fill="x", padx=12, pady=(12, self.px(8)))
         tk.Frame(self, bg=look.EDGE, height=1).pack(fill="x", padx=12, pady=(0, self.px(8)))
         self.page, self.page_shown = "set", tk.StringVar(value="set")  # 今出している画面
-        self.made = False  # 作成した結果があるか
         self.origin = self.landing = None  # 「確認」から開いた行と、戻ったときに見せる場所
 
         def tab(parent, kind, sign, text, about):
@@ -691,16 +741,21 @@ class Tool(ttk.Frame):
 
         self.tabs = ttk.Frame(line)
         for kind, sign, text, about in (("set", "edit", "変更内容", "元の EAR のどこをどう変えるかを決める"),
-                                        ("pick", "all", "作るもの", "作る拠点、環境、サイトを選ぶ"),
+                                        ("pick", "all", "作るもの", "作る拠点、環境、用途を選ぶ"),
                                         ("diff", "eye", "確認", "作成する前に、変更前と変更後を確かめる"),
                                         ("out", "folder", "出力先", "作ったものを入れる場所を決める")):
             if kind != "set":  # 左から順に進むことがわかるように、間に「＞」を置く
                 ttk.Label(self.tabs, image=look.icon(self, "next", 9, look.OFF)).pack(side="left", padx=self.px(4))
             tab(self.tabs, kind, sign, text, about).pack(side="left")
-        self.go = ttk.Button(line, text="作成", command=self.create, style="Go.TButton", width=-11,
+        line.put(self.tabs, self.px(16))
+        # 右の端から順に置く。「記録」をいつも出すのは、「作成」の位置を動かさないため
+        right = line.group(right="always")
+        tab(right, "log", "list", "記録", "作成した結果を見る").pack(side="right")
+        look.rule(right, "right", 10)
+        self.go = ttk.Button(right, text="作成", command=self.create, style="Go.TButton", width=-11,
                              image=look.icon(self, "app", on=look.ON_MAIN), compound="left")
-        self.log_button = line.divide(tab(line, "log", "list", "記録", "作成した結果を見る"))  # 作成するまでは出さない
-        self.real = look.tip(ttk.Label(line, text=" 本番あり", foreground=look.WARN, image=look.icon(self, "warn", on=look.WARN), compound="left"),
+        self.go.pack(side="right")
+        self.real = look.tip(ttk.Label(right, text=" 本番あり", foreground=look.WARN, image=look.icon(self, "warn", on=look.WARN), compound="left"),
                              lambda: ("これから作るもの：" + core.describe_jobs([p["name"] for p in self.settings["places"]], self.picks),
                                       (0, 0, self.real.winfo_width(), self.real.winfo_height())))
 
@@ -708,14 +763,20 @@ class Tool(ttk.Frame):
         f = self.body
         self.outputs = ear_make.Outputs(f, self.zoom, self.edit_output, self.pick_output, lambda: not self.working)
         self.pick_box = ttk.Frame(f)
-        self.picks = set()  # 作るもの {(環境, サイト, 拠点の名前)}。最初は何も選ばず、次からは前回のものを戻す
-        self.matrix = ear_make.Matrix(self.pick_box, self.zoom, self.picks, self._has_own, self._warn)
+        self.picks = set()  # 作るもの {(環境, 用途, 拠点の名前)}。最初は何も選ばず、次からは前回のものを戻す
+        self.matrix = ear_make.Matrix(self.pick_box, self.zoom, self.picks, self._warn)
         self.register = look.button(self.pick_box, "place", "拠点の名前と番号を登録する", self.edit_places, "拠点を登録")
         box = ttk.Frame(f)
         self.log = tk.Text(box, wrap="none", state="disabled", font=("BIZ UDGothic", 10), height=12)
         ys = ttk.Scrollbar(box, command=self.log.yview)
         xs = ttk.Scrollbar(box, command=self.log.xview, orient="horizontal")
         self.log.configure(yscrollcommand=ys.set, xscrollcommand=xs.set)
+        self.undo_line = line = ttk.Frame(box)  # 上書きした回があるときだけ、下に出す
+        self.undo_text = tk.StringVar()
+        self.undo_button = look.button(line, "undo", "最後に上書きした回の EAR を、まとめて入れ替える", self.undo, " ")
+        self.undo_button.pack(side="right")
+        ttk.Label(line, textvariable=self.undo_text, foreground=look.SUB).pack(side="left")
+        line.pack(side="bottom", fill="x", pady=(self.px(8), 0))
         ys.pack(side="right", fill="y")
         xs.pack(side="bottom", fill="x")
         self.log.pack(fill="both", expand=True)
@@ -724,6 +785,10 @@ class Tool(ttk.Frame):
         self._build_picks()
         self.log.tag_configure("err", foreground=look.BAD)
         self.log.tag_configure("head", foreground=look.INFO)
+        self.log.tag_configure("sub", foreground=look.SUB)
+        self.write("作成すると、ここに結果が出ます。", "sub")
+        self.blank = True  # まだ何も作成していない
+        self._fill_undo()
 
     def _build_picks(self):
         """表の拠点を、拠点の一覧に合わせる。なくなった拠点は、選んだものからも外す。"""
@@ -737,9 +802,6 @@ class Tool(ttk.Frame):
             self.matrix.draw()
         else:
             self.register.pack(anchor="w")
-
-    def _has_own(self, env, site, name):
-        return core.own_folder(self.settings, {"name": name}, env, site) is not None
 
     def _build_diff(self, parent):
         """変更前（左）と変更後（右）を並べる欄。縦も横も一緒に動く。"""
@@ -767,30 +829,18 @@ class Tool(ttk.Frame):
             "info": dict(font=label, foreground=look.SUB, **plain),
             "line": dict(font=self.font, **plain),
         }
-        self.split = tk.PanedWindow(box, orient="horizontal", sashwidth=self.px(8), bg=look.EDGE, borderwidth=0,
-                                    sashcursor="sb_h_double_arrow")
-        self.split.grid(row=0, column=0, sticky="nsew")
-        self.fixed_split = False
         self.need = 0
+        self.split = ear_view.Split(box, self.zoom, ("変更前", "変更後"), self._split_start,
+                                    "灰色の行はコメントです。真ん中の柱をドラッグすると幅が変わり、ダブルクリックで元に戻ります。")
+        self.split.grid(row=0, column=0, sticky="nsew")
         self.bands, self.stick_job = [], None
         self.wheel_left, self.wheel_job = 0, None
-        self.titles = []
-        self.panes, bars = [], []
+        self.panes = []
         ys = ttk.Scrollbar(box)
         ys.grid(row=0, column=1, sticky="ns")
-        for col, title in enumerate(("変更前", "変更後")):
-            side = ttk.Frame(self.split)
-            self.titles.append(look.tip(ttk.Label(side, text=title, foreground=look.SUB),
-                                        "灰色の行はコメントです。真ん中の柱をドラッグすると幅が変わり、ダブルクリックで元に戻ります。"))
-            self.titles[-1].pack(anchor="w", padx=4, pady=2)
-            hole = ttk.Frame(side)  # 文字の欄をのぞく枠。柱を動かす間は、欄の大きさを変えずに枠だけを動かす
+        for col, hole in enumerate(self.split.holes):
             t = tk.Text(hole, wrap="none", state="disabled", font=self.font, width=20, height=8,
                         spacing1=self.px(2), spacing3=self.px(2), borderwidth=0, padx=0)
-            xs = ttk.Scrollbar(side, orient="horizontal")
-            bars.append(xs)
-            xs.pack(side="bottom", fill="x")
-            hole.pack(fill="both", expand=True)
-            t.place(x=0, y=0, relwidth=1, relheight=1)
             for tag, kind in self.looks.items():
                 t.tag_configure(tag, **kind)
             t.tag_configure("part", foreground=look.OLD if col == 0 else look.NEW,
@@ -811,9 +861,10 @@ class Tool(ttk.Frame):
             t.bind("<Leave>", lambda e: self._hover(None))
             t.bind("<ButtonRelease-1>", self._link_pressed)
             self.panes.append(t)
-            self.split.add(side, minsize=self.px(120), stretch="never" if col == 0 else "always")
 
-        self.sides = ear_view.SideBySide(self.panes, bars)
+        self.sides = ear_view.SideBySide(self.panes, self.split.bars)
+        for i, t in enumerate(self.panes):
+            self.split.put(i, t)
 
         def moved(first, last):
             ys.set(first, last)
@@ -827,11 +878,6 @@ class Tool(ttk.Frame):
             t.configure(yscrollcommand=moved)
             t.bind("<Configure>", lambda e: self._stick_later(), add="+")
         ys.configure(command=self._scroll)
-        self.split_width = 0
-        self.split.bind("<Configure>", self._split_resized)
-        self.split.bind("<Button-1>", self._sash_held)
-        self.split.bind("<ButtonRelease-1>", self._sash_dropped)
-        self.split.bind("<Double-Button-1>", lambda e: self.after_idle(self.fit_split))
 
     # ---- 「確認」の行から、その設定を開く
     def _link_at(self, event):
@@ -954,36 +1000,10 @@ class Tool(ttk.Frame):
         else:
             self.wheel_job = self.after(12, self._glide)
 
-    def _sash_held(self, event):
-        """柱を動かす間は、文字の欄を先に広げておく。動かすたびに大きさを変えると、中を作り直すので遅れる。"""
-        for t in self.panes:
-            first, last = t.xview()
-            wide = t.winfo_width()
-            if first > 0:  # 横に動かしてあるときは、文字の終わりまで。それより広げると、横の位置がずれる
-                room = round(wide * (1 - first) / (last - first))
-            else:
-                room = self.split.winfo_width()
-            t.place_configure(relwidth=0, width=max(wide, room))
-        self.update_idletasks()
-
-    def _sash_dropped(self, event):
-        self.fixed_split = True
-        for t in self.panes:
-            t.place_configure(relwidth=1, width=0)
-
-    def fit_split(self):
-        """変更前の一番長い行に幅を合わせ、変更後をすぐ隣に寄せる。"""
-        self.fixed_split = False
-        self.update_idletasks()
+    def _split_start(self, across):
+        """柱の最初の位置。変更前の一番長い行に幅を合わせ、変更後をすぐ隣に寄せる。"""
         need = self.need + self.px(44)  # 帯の字下げと余白の分
-        self.split.sash_place(0, round(min(max(need, self.px(220)), self.split.winfo_width() * .6)), 0)
-
-    def _split_resized(self, event):
-        """窓の幅が変わったら、変更後が狭くなりすぎないように柱を動かす。自分で動かした柱は、入りきる間はそのままにする。"""
-        if event.width != self.split_width:
-            self.split_width = event.width
-            if self.need and (not self.fixed_split or self.panes[0].winfo_width() > event.width - self.px(200)):
-                self.after_idle(self.fit_split)
+        return min(max(need, self.px(220)), across * .6) if self.need else across / 2
 
     def _build_settings(self):
         self.set_box = ttk.Frame(self.body)
@@ -1018,12 +1038,8 @@ class Tool(ttk.Frame):
         ear_view.wrap(self.status_label).pack(side="bottom", fill="x", pady=6)
         area = ttk.Frame(f)
         area.pack(fill="both", expand=True)
-        self.tree = CheckTree(area, (("value", 440),),
-                              self.zoom, self.toggle_rules, self.reordered, self._status, self.open_rule)
-        bar = ttk.Scrollbar(area)
-        self.tree.attach(bar)
-        bar.pack(side="right", fill="y")
-        self.tree.pack(fill="both", expand=True)
+        self.tree = CheckTree(area, self.zoom, ("変える場所", "変更内容"), self.toggle_rules, self.reordered, self._status, self.open_rule)
+        self.tree.lay(area)
         self._status("")
 
     def _status(self, text):
@@ -1134,7 +1150,7 @@ class Tool(ttk.Frame):
     def close(self):
         """片付ける。閉じるのをやめたときは False を返す。"""
         if self.creating and not dialogs.askokcancel(
-                "終了の確認", "EAR を作成中です。終了すると、残りは作成されません。", parent=self):
+                "終了の確認", f"EAR の{self.creating}中です。終了すると、残りは{self.creating}されません。", parent=self):
             return False
         self.outputs.commit()
         self.engine.stop(wait=3)  # 書きかけのファイルを消し終わるまで待つ
@@ -1161,6 +1177,7 @@ class Tool(ttk.Frame):
     def _start(self, text, total=0):
         self.working = True
         self.go.state(["disabled"])
+        self.undo_button.state(["disabled"])
         self.progress.set(text if total else text + "…")
         self.bar.stop()
         self.bar.configure(mode="determinate" if total else "indeterminate", maximum=total or 100, value=0)
@@ -1174,8 +1191,9 @@ class Tool(ttk.Frame):
             self.bar.start(15)
 
     def _idle(self):
-        self.working = self.creating = False
+        self.working, self.creating = False, ""
         self.task = self.drawing = None
+        self.undo_button.state(["!disabled"])
         for name in ("poll_job", "draw_job", "foot_job"):
             if getattr(self, name):
                 self.after_cancel(getattr(self, name))
@@ -1219,7 +1237,8 @@ class Tool(ttk.Frame):
         creating, drawing, done = self.creating, self.drawing, int(float(self.bar["value"]))
         self.stop()
         if creating:
-            self.write(f"中止しました。{done} 個目までは終わっています。残りは作成していません。", "err")
+            self.write(f"中止しました。{done} 個目までは終わっています。残りは{creating}していません。", "err")
+            self._fill_undo()
         elif drawing:
             self._band("中止したため、途中までの表示です", "warn")
             self._end_diff()
@@ -1237,22 +1256,17 @@ class Tool(ttk.Frame):
         bad = core.output_errors(s, jobs)
         rows = []
         for i, (env, site, b) in enumerate(jobs):
-            own = core.own_folder(s, b, env, site)
-            missing = i in bad and bad[i].code == "E72"  # まだ選んでいないだけなので、赤くはしない
-            rows.append(((env, site, b["name"]), core.job_name(env, site, b), core.usual_folder(s, b, env, site) if own is None else own,
-                         own is not None, i in bad and not missing))
+            rows.append(((env, site, b["name"]), core.job_name(env, site, b), core.own_folder(s, b, env, site) or "",
+                         i in bad and bad[i].code != "E72"))  # まだ決めていないだけなら、赤くはしない
         said = next((str(e) for e in bad.values() if e.code != "E72"), "")
-        self.outputs.fill(s["output_dir"], rows, said, "「作るもの」で、作るものを選んでください" if s["places"] else "拠点を登録すると、ここに出力先が出ます")
+        self.outputs.fill(rows, said, "「作るもの」で、作るものを選んでください" if s["places"] else "拠点を登録すると、ここに出力先が出ます")
 
     def _place_of(self, name):
         return next(b for b in self.settings["places"] if b["name"] == name)
 
     def edit_output(self, key, folder):
-        if key == self.outputs.BASE:
-            self.settings["output_dir"] = core.clean_folder(folder)
-        else:
-            env, site, name = key
-            core.set_folder(self.settings, self._place_of(name), env, site, folder)
+        env, site, name = key
+        core.set_folder(self.settings, self._place_of(name), env, site, folder)
         self.store()
 
     def pick_output(self, key):
@@ -1300,7 +1314,7 @@ class Tool(ttk.Frame):
             self.show(want)
 
     def clear(self):
-        self.made = True
+        self.blank = False
         self.show("log")
         self.log.configure(state="normal")
         self.log.delete("1.0", "end")
@@ -1384,7 +1398,7 @@ class Tool(ttk.Frame):
             self.store()
 
     def jobs(self):
-        """選んだもの [(環境, サイト, 拠点)]。"""
+        """選んだもの [(環境, 用途, 拠点)]。"""
         return [(env, site, b) for env, site in ear_make.Matrix.COLUMNS for b in self.settings["places"]
                 if (env, site, b["name"]) in self.picks]
 
@@ -1477,7 +1491,7 @@ class Tool(ttk.Frame):
         self._hover(None)
         self.need, self.bands, self.links, self.wheel_left = 0, [], {}, 0
         self.update_idletasks()
-        room = self.panes[0].winfo_width() if self.fixed_split else self.split.winfo_width() * .6
+        room = self.panes[0].winfo_width() if self.split.fixed else self.split.winfo_width() * .6
         self.limit = max(self.px(200), room - self.px(44))
         for t in self.panes:
             t.configure(state="normal")
@@ -1489,8 +1503,8 @@ class Tool(ttk.Frame):
             t.configure(state="disabled")
             t.xview("moveto", 0)
             t.yview("moveto", 0)
-        if not self.fixed_split:
-            self.fit_split()
+        if not self.split.fixed:
+            self.split.fit()
         for t in self.panes:  # 行の高さの計算を終わらせ、直後のスクロールで左右がずれないようにする
             self.tk.call(t, "sync")
         if self.landing:
@@ -1524,28 +1538,106 @@ class Tool(ttk.Frame):
         notes = [f"{len(jobs)} 個の EAR を作成します。"]
         if any(env == "本番" for env, _, _ in jobs):
             notes.append("【本番用】が含まれています。")
-        by_site = any(r.get("backup") is not None or any(w["site"] for x in r.get("rows", ()) for w in x["when"]) for r in active)
-        if any(site == "バックアップ" for _, site, _ in jobs) and not by_site:
-            notes.append("バックアップ用の変更が 1 つも登録されていないため、メイン用と同じ内容になります。")
+        used = {w["site"] for r in active for x in r.get("rows", ()) for w in x["when"]}
+        for site, key, sites in ((core.BACKUP, "backup", core.SITES[:2]), (core.DEPLOY, "deploy", core.SITES)):
+            if any(s == site for _, s, _ in jobs) and not used & set(sites) and all(r.get(key) is None for r in active):
+                notes.append(f"{site}用の変更が 1 つも登録されていないため、メイン用と同じ内容になります。")
         if exists:
-            notes.append(f"作成済みの {exists} 個は上書きされます。")
-        if not dialogs.askokcancel("作成の確認", "\n\n".join(notes), parent=self):
+            notes.append(f"作成済みの {len(exists)} 個は上書きされます（中身が変わるものは、前のものを控えに残します）。")
+        cells = {(env, site, b["name"]): ("上書き", look.WARN, look.WARN_BACK) if core.job_name(env, site, b) in exists
+                 else ("新規", look.INFO, look.RAISED) for env, site, b in jobs}
+        if not dialogs.askokcancel("作成の確認", "\n\n".join(notes), parent=self, more=self._chart(cells) if exists else None):
             return
         self.clear()
         folders = {os.path.dirname(core.output_path(self.settings, b, env, site)) for env, site, b in jobs}
-        self.job(f"作成中… 0／{len(jobs)} 個", "create", (self.settings, jobs), lambda ok: self._created(ok, len(jobs)),
-                 total=len(jobs), step=self._one_created, folders=folders)
-        self.creating = True
+        self.job(f"作成中… 0／{len(jobs)} 個", "create", (self.settings, jobs, self.keep), lambda r: self._created(len(jobs), *r),
+                 total=len(jobs), step=self._one_created, folders={*folders, self.keep})
+        self.creating = "作成"
 
     def _one_created(self, body):
         ok, text = body
         done = int(float(self.bar["value"])) + 1
         self.bar.configure(value=done)
-        self.progress.set(f"作成中… {done}／{int(float(self.bar['maximum']))} 個")
+        self.progress.set(f"{self.creating}中… {done}／{int(float(self.bar['maximum']))} 個")
         self.write(text, "" if ok else "err")
 
-    def _created(self, ok, total):
+    def _created(self, total, ok, changed, same):
         self.write(f"完了：{total} 個のうち {ok} 個を作成しました。", "head" if ok == total else "err")
+        self._fill_undo((changed, same))
+
+    def _chart(self, cells):
+        """確認の小窓に置く、拠点と用途の表。文とボタンが画面に収まるように、高さを抑える。"""
+        most = max(self.px(140), self.winfo_screenheight() - self.px(470))
+        return lambda box: ear_make.Chart(box, self.zoom, cells, most)
+
+    # ---- 上書き前に戻す
+    def _fill_undo(self, made=None):
+        """最後に上書きした回があれば、入れ替えるボタンを出す。
+
+        made は、作成した直後の (控えを取って上書きした数, 前と同じ内容だった数)。ボタンが今回の分でないときは、そう知らせる。
+        """
+        changed, same = made or (0, 0)
+        try:
+            book, problem = ear_keep.read_book(self.keep), ""
+        except core.ToolError as e:
+            book, problem = None, str(e)
+        items = book["items"] if book else []
+        if items:
+            old = book["now"] == ear_keep.OLD
+            self.undo_button.configure(text="作成した EAR に戻す" if old else "上書き前の EAR に戻す")
+            self.undo_text.set(f"{self._when(book)} に" + ("上書きした分を、上書き前に戻しました" if old else f" {len(items)} 個を上書きしました"))
+            if made and changed and same:
+                self.undo_text.set(self.undo_text.get() + f"（ほかの {same} 個は、前と同じ内容）")
+            elif made and not changed:
+                self.undo_text.set(("今回は、前と同じ内容でした。" if same else "今回は、上書きしていません。") + f"戻せるのは {self._when(book)} の回です")
+            self.undo_button.pack(side="right")
+        else:
+            self.undo_text.set(problem or (f"上書きした {same} 個は、前と同じ内容だったので、戻すものはありません" if same else ""))
+            self.undo_button.pack_forget()
+
+    @staticmethod
+    def _when(book):
+        t = time.strptime(book["time"], "%Y-%m-%d %H:%M")
+        return f"{t.tm_mon}月{t.tm_mday}日 {t.tm_hour}:{t.tm_min:02}"
+
+    def undo(self):
+        if not self.working:
+            self.job("今の EAR を調べています", "undo_look", (self.keep, self.settings["base_ear"]), self._undo_confirm)
+
+    def _undo_confirm(self, found):
+        book, states = found
+        to = "上書き前の EAR" if ear_keep.target(book) == ear_keep.OLD else "作成した EAR"
+        now = "作成した EAR" if to == "上書き前の EAR" else "上書き前の EAR"
+        ready = [i["name"] for i, s in zip(book["items"], states) if s == ear_keep.READY]
+        rest = [s for s in states if s not in (ear_keep.READY, ear_keep.DONE)]
+        looks = {ear_keep.READY: ("戻す", look.WARN, look.WARN_BACK), ear_keep.DONE: ("戻し済み", look.SUB, look.RAISED)}
+        chart = self._chart({tuple(i["name"].split("・", 2)): looks.get(s, ("そのまま", look.SUB, look.RAISED))
+                             for i, s in zip(book["items"], states)})
+        left = f"「そのまま」の {len(rest)} 個は、あとから変わったか、なくなっているため、変えません。"
+        if not ready and ear_keep.DONE not in states:
+            dialogs.showinfo("戻せるものがありません", left, parent=self, more=chart)
+            return
+        notes = [f"{self._when(book)} に上書きした EAR のうち、{len(ready)} 個を{to} に戻します。"]
+        if any(n.startswith("本番・") for n in ready):
+            notes.append("【本番用】が含まれています。")
+        if rest:
+            notes.append(left)
+        if book["added"] and ear_keep.target(book) == ear_keep.OLD:
+            notes.append(f"新しく作った {book['added']} 個は、そのまま残ります。")
+        notes.append(f"あとから、「{now} に戻す」で今の状態にもできます。")
+        if ready and not dialogs.askokcancel(f"{to} に戻す確認", "\n\n".join(notes), parent=self, more=chart):
+            return
+        if self.blank:
+            self.clear()
+        total = len(states)
+        self.write(f"{to} に戻します。", "head")
+        self.job(f"入れ替え中… 0／{total} 個", "undo", (self.keep, self.settings["base_ear"]), lambda r: self._undone(to, *r),
+                 total=total, step=self._one_created, folders={self.keep, *(os.path.dirname(i["path"]) for i in book["items"])})
+        self.creating = "入れ替え"
+
+    def _undone(self, to, good, bad):
+        self.write(f"完了：{good} 個が{to} になりました。" + (f"{bad} 個は失敗しました。もう一度押すと、残りを戻します。" if bad else ""), "err" if bad else "head")
+        self._fill_undo()
 
     # ---- 変更内容
     def selected(self):
@@ -1635,7 +1727,7 @@ class Tool(ttk.Frame):
             used |= {o["place"] for o in self.settings["outputs"]}
             gone = sorted(used - set(renamed) - {""})
             if gone and not dialogs.askokcancel(
-                    "削除の確認", f"{'、'.join(gone)}を使う条件と、個別に決めた出力先も、登録から外れます。", parent=self):
+                    "削除の確認", f"{'、'.join(gone)}を使う条件と、決めた出力先も、登録から外れます。", parent=self):
                 return
             core.apply_places(self.settings, places, renamed)
             kept = {(env, site, renamed[n]) for env, site, n in self.picks if n in renamed}
@@ -1666,8 +1758,7 @@ class Tool(ttk.Frame):
             except OSError as e:
                 raise core.ToolError("E61", "設定ファイルを開けません。") from e
             if dialogs.askokcancel("読み込みの確認", "今の変更内容と拠点の一覧を、選んだファイルのものに置き換えます。", parent=self):
-                for k in ("base_ear", "output_dir"):  # 場所は PC ごとに違うので、今のものを優先する
-                    new[k] = self.settings[k] or new[k]
+                new["base_ear"] = self.settings["base_ear"] or new["base_ear"]  # 場所は PC ごとに違うので、今のものを優先する
                 names = {p["name"] for p in new["places"]}
                 new["outputs"] = [o for o in self.settings["outputs"] if o["place"] in names] or new["outputs"]
                 self.settings = new

@@ -9,8 +9,9 @@ from tkinter import ttk
 import ear_core as core
 import neko_look as look
 import neko_windows as windows
+import neko_windows as windows
 
-BOTH = {"place": core.ALL_PLACES, "env": "本番・検証", "site": "両サイト"}  # どちらでも使うとき
+ANY = "すべて"  # 本番、検証、デプロイのどれでも使うとき
 BAD, SUB = look.BAD, look.SUB
 
 
@@ -23,6 +24,16 @@ def row_text(row):
     return "、".join(map(when_text, row["when"]))
 
 
+def old_whens(rules):
+    """今は選べない、メインやバックアップを使った以前の条件。"""
+    return list(dict.fromkeys(when_text(w) for r in rules if r["type"] == core.PICK for row in r["rows"] if not row["keep"]
+                              for w in row["when"] if core.use_of(w) not in ("", *core.USES)))
+
+
+def old_text(whens):
+    return f"今は選べない、以前の条件が残っています：{'、'.join(whens)}。選び直してください"
+
+
 def target_text(rule):
     n = rule["row"]["nth"] if "row" in rule and rule["row"]["of"] > 1 else rule.get("nth")
     return rule.get("target", "") + ("" if n is None else f"（{n + 1} 番目）")
@@ -33,8 +44,9 @@ def describe(rule, places):
     name = target_text(rule)
     if rule["type"] in (core.XML, core.PROP):
         text = rule.get("value", "")
-        if rule.get("backup") is not None:
-            text = f"メイン：{text}　バックアップ：{rule['backup']}"
+        others = [f"{name}：{rule[k]}" for name, k in ((core.BACKUP, "backup"), (core.DEPLOY, "deploy")) if rule.get(k) is not None]
+        if others:
+            text = "　".join([f"{core.SITES[0]}：{text}", *others])
         return name, text, ""
     if rule["type"] != core.PICK:
         return name or "（ファイル全体）", "", "以前の設定を引き継げませんでした。開いて選び直してください。"
@@ -44,6 +56,8 @@ def describe(rule, places):
         return name, text, "使う条件が、まだ 1 つも決まっていません。"
     if state["dup"]:
         return name, text, "2 行以上が当てはまります：" + "、".join(state["dup"])
+    if old := old_whens([rule]):
+        return name, text, old_text(old)
     return name, text, ""
 
 
@@ -192,6 +206,113 @@ class SideBySide:
                 t.xview_scroll(move, "pixels")
 
 
+class Split(tk.Frame):
+    """左右に分け、間の柱で幅を変えられる枠。横のスクロールバーも、左右に 1 本ずつ付ける。
+
+    柱を動かす間に中身の大きさを変えると、描き直しで遅れてちらつく。つかんだときに中身を広げておき、
+    動かす間は、柱と右の欄をまとめた front の位置だけを変える。別々に動かすと、そのたびに描き直しが起きる。
+    holes の中に中身を作り、put で置く。start は、枠の幅を受け取って最初の柱の位置を返す。自分で動かした柱は fixed になる。
+    """
+
+    def __init__(self, parent, zoom, titles, start, about):
+        super().__init__(parent, bg=look.BACK, width=round(500 * zoom), height=round(200 * zoom))
+        self.start, self.thick = start, round(8 * zoom)
+        self.least, self.room = round(120 * zoom), round(200 * zoom)
+        self.at, self.across, self.fixed = 0, 0, False
+        self.held = None  # 動かしている間の、つかんだ場所
+        self.sides, self.holes, self.bars, self.inside = [], [], [], [None, None]
+        self.front = tk.Frame(self, bg=look.BACK)
+        for title, under in zip(titles, (self, self.front)):
+            side = ttk.Frame(under)
+            look.tip(ttk.Label(side, text=title, foreground=look.SUB), about).pack(anchor="w", padx=4, pady=2)
+            hole = tk.Frame(side, bg=look.DEEP)
+            hole.pack(fill="both", expand=True)
+            self.sides.append(side)
+            self.holes.append(hole)
+            self.bars.append(ttk.Scrollbar(under, orient="horizontal"))
+        self.bar = tk.Frame(self.front, bg=look.EDGE, cursor="sb_h_double_arrow")
+        self.bar.place(x=0, y=0, width=self.thick, relheight=1)
+        self.front.lift()  # 広げた左の上に重ねる
+        self.bind("<Configure>", self._resized)
+        self.bar.bind("<Enter>", lambda e: self.bar.configure(bg=look.LIT))
+        self.bar.bind("<Leave>", lambda e: self.bar.configure(bg=look.EDGE if self.held is None else look.LIT))
+        self.bar.bind("<Button-1>", self._hold)
+        self.bar.bind("<B1-Motion>", self._drag)
+        self.bar.bind("<ButtonRelease-1>", self._drop)
+        self.bar.bind("<Double-Button-1>", lambda e: self.after_idle(self.fit))
+
+    def put(self, i, widget, then=None):
+        """i 番目（左が 0）に中身を置く。横に動いたら then(始まり) を呼ぶ。"""
+        def moved(first, last):
+            if self.held is None:  # 広げている間の長さは、見えている長さと違う
+                self.bars[i].set(first, last)
+            if then:
+                then(first)
+        self.inside[i] = widget
+        widget.configure(xscrollcommand=moved)
+        widget.place(x=0, y=0, relwidth=1, relheight=1)
+
+    def fit(self):
+        """柱を最初の位置に戻す。"""
+        self.fixed = False
+        self._move(self.start(self.winfo_width()))
+
+    def _resized(self, event):
+        """自分で動かした柱は、入りきる間はそのままにする。"""
+        if event.width != self.across:
+            self.across = event.width
+            if not self.fixed or self.at > event.width - self.room:
+                self.fit()
+        self._move(self.at)
+
+    def _move(self, at):
+        across, tall = self.winfo_width(), self.bars[0].winfo_reqheight()
+        self.at = at = round(max(self.least, min(at, across - self.thick - self.least)))
+        if self.held is not None:
+            self.front.place_configure(x=at)
+            return
+        self.front.place(x=at, y=0, width=across - at, relheight=1)
+        for side, bar, x, wide in zip(self.sides, self.bars, (0, self.thick), (at, across - at - self.thick)):
+            side.place(x=x, y=0, width=wide, relheight=1, height=-tall)
+            bar.place(x=x, rely=1, y=-tall, width=wide, height=tall)
+
+    def _hold(self, event):
+        self.held = event.x
+        self.front.place_configure(width=self.across)
+        for side, w in zip(self.sides, self.inside):
+            side.place_configure(width=self.across)
+            (first, last), wide = w.xview(), w.winfo_width()
+            if first > 0:  # 横に動かしてあるときは、中身の終わりまで。それより広げると、横の位置がずれる
+                wide = max(wide, round(wide * (1 - first) / (last - first)))
+            else:
+                wide = self.across
+            w.place_configure(relwidth=0, width=wide)
+        self.update_idletasks()
+
+    def _drag(self, event):
+        if self.held is None:
+            return
+        if event.x_root - self.winfo_rootx() - self.held != self.at:
+            self.fixed = True
+            windows.next_frame()
+            self._move(self.winfo_pointerx() - self.winfo_rootx() - self.held)  # 待つ間に動いた分も合わせる
+            self.update_idletasks()
+
+    def _drop(self, event):
+        if self.held is None:
+            return
+        self.held = None
+        self._move(self.at)
+        self.update_idletasks()  # 先に枠を縮める。中身と同時に変えると、一度広がって横の位置がずれる
+        for w in self.inside:
+            w.place_configure(relwidth=1, width=0)
+        self.update_idletasks()
+        over = self.winfo_containing(*self.winfo_pointerxy()) is self.bar
+        self.bar.configure(bg=look.LIT if over else look.EDGE)
+        for w, bar in zip(self.inside, self.bars):
+            bar.set(*w.xview())
+
+
 class Scroll(ttk.Frame):
     """中身（body）が入りきらないとき、縦に動かせる入れ物。"""
 
@@ -296,7 +417,7 @@ class FileView(ttk.Frame):
         look.tip(self.names, lambda: (self.name.get(), (0, 0, self.names.winfo_width(), self.names.winfo_height())))
 
         box = shown_for = line.divide(line.group(gap=self.px(20), right="always"))
-        look.tip(ttk.Label(box, image=look.icon(self, "eye")), "変更後に表示する拠点・環境・サイト").pack(side="left")
+        look.tip(ttk.Label(box, image=look.icon(self, "eye")), "変更後に表示する拠点・環境・用途").pack(side="left")
         self.where = {}
         for key, values, width in (("place", (), 6), ("env", core.ENVS, 4), ("site", core.SITES, 9)):
             var = self.where[key] = tk.StringVar(value=core.FIRST_ENV if key == "env" else values[0] if values else "")
@@ -857,21 +978,21 @@ class FileView(ttk.Frame):
         self.panel.listen()
 
     def _many_when(self, whens):
-        """選んでいる行の環境とサイトを、まとめて変える欄。拠点は行ごとに違うので、変えない。"""
+        """選んでいる行を本番、検証、デプロイのどれで使うかを、まとめて変える欄。拠点は行ごとに違うので、変えない。"""
         self.vars = []
         if not whens:
             return
         line = self._line()
         part = line.group(gap=8)
-        look.tip(ttk.Label(part, image=look.icon(self, "place")), "選んでいる行の環境とサイトを、まとめて変える").pack(side="left")
-        for key, names, width in (("env", core.ENVS, 9), ("site", core.SITES, 10)):
-            def change(text, key=key):
-                for w in whens:
-                    w[key] = "" if text == BOTH[key] else text
-                self._changed()
+        look.tip(ttk.Label(part, image=look.icon(self, "place")), "選んでいる行を、本番、検証、デプロイのどれで使うか").pack(side="left")
 
-            now = {w[key] or BOTH[key] for w in whens}
-            self._choice(part, now.pop() if len(now) == 1 else "行ごと", (BOTH[key], *names), change, width)
+        def change(text):
+            for w in whens:
+                core.set_use(w, text)
+            self._changed()
+
+        now = {core.use_of(w) or ANY for w in whens}
+        self._choice(part, now.pop() if len(now) == 1 else "行ごと", (ANY, *core.USES), change, 13)
 
     def _line(self):
         f = Flow(self.panel.body, least=self.px(32))  # 入るものが変わっても、下の段が動かないようにする
@@ -963,48 +1084,63 @@ class FileView(ttk.Frame):
     def _add_when(self, rule, row):
         """条件を 1 つ足す。まだどの行でも使っていない拠点があれば、それにする。
 
-        本番か検証かだけで分けている途中なら、残りのほうにする。
+        本番か検証かだけで分けている途中なら、残りのほうにする。両方あれば、デプロイにする。
         """
         places = [p["name"] for p in self.tool.settings["places"]]
         whens = [w for r in rule["rows"] for w in r["when"]]
-        used, envs = {w["place"] for w in whens}, {w["env"] for w in whens if not w["place"]}
+        usual = [w for w in whens if w["site"] != core.DEPLOY]
+        used, envs = {w["place"] for w in usual}, {w["env"] for w in usual if not w["place"]}
         name = next((p for p in places if p not in used), places[0] if places else None)
         if name is None:
             return self.say("先に、一覧の「拠点の一覧」で拠点を登録してください。", True)
         rest = [e for e in core.ENVS if e not in envs]
-        split = used == {""} and len(rest) == 1 and "" not in envs
-        row["when"].append({"place": "" if split else name, "env": rest[0] if split else "", "site": ""})
+        by_env = used == {""} and "" not in envs
+        split, deploy = by_env and len(rest) == 1, by_env and not rest and len(usual) == len(whens)
+        row["when"].append({"place": "" if split or deploy else name, "env": rest[0] if split else "", "site": core.DEPLOY if deploy else ""})
         row.pop("never", None)
 
     def _value_panel(self, rule):
-        size = max(len(rule.get(k) or "") for k in ("value", "backup"))
+        size = max(len(rule.get(k) or "") for k in ("value", "backup", "deploy"))
         if size > core.LONG:  # 長すぎる値を入力欄に入れると、画面が止まる
             line = self._line()
             line.put(ttk.Label(line, text=f"値が長い（{size} 文字）ため、ここには表示できません。", foreground=SUB))
             line.put(look.button(line, "edit", "今の値を消して、新しい値を入れる", lambda: self.after_idle(self._renew, rule), "入れ直す"))
             return
         value, backup = tk.StringVar(value=rule.get("value", "")), tk.StringVar(value=rule.get("backup") or "")
-        split = tk.BooleanVar(value=rule.get("backup") is not None)
+        same = [rule.get("deploy") is None]  # デプロイの値を入れるまでは、メインと同じにしておく
+        deploy = tk.StringVar(value=value.get() if same[0] else rule["deploy"])
+        split = tk.BooleanVar(value=rule.get("backup") is not None or not same[0])
         grid = ttk.Frame(self.panel.body)
         grid.pack(fill="x")
         grid.columnconfigure(1, weight=1)
         rows, last = [], [0]  # last の最後は、カーソルを最後に置いた欄
-        for i, var in enumerate((value, backup)):
+        for i, var in enumerate((value, backup, deploy)):
             entry = ttk.Entry(grid, textvariable=var, validate="key", validatecommand=(self.register(self._fits), "%P"))
             entry.bind("<FocusIn>", lambda e, i=i: last.append(i))
-            rows.append((ttk.Label(grid, text=core.SITES[1], width=10), entry))
+            rows.append((ttk.Label(grid, text=core.SITES[i], width=10), entry))
             for col, (w, place) in enumerate(zip(rows[-1], (dict(sticky="w"), dict(sticky="ew", padx=(self.px(6), 0))))):
                 w.grid(row=i, column=col, pady=self.px(3), **place)
             entry.icursor("end")
 
         def layout():
             rows[0][0].configure(text=core.SITES[0] if split.get() else "新しい値")
-            for w in rows[1]:
+            for w in (*rows[1], *rows[2]):
                 w.grid() if split.get() else w.grid_remove()
 
         def save(*_):
             rule["value"], rule["backup"] = value.get(), backup.get() if split.get() else None
+            rule["deploy"] = deploy.get() if split.get() and not same[0] else None
             self._changed()
+
+        def main_edited(*_):
+            if same[0]:
+                deploy.set(value.get())
+                same[0] = True  # deploy_edited が外すので、戻す
+            save()
+
+        def deploy_edited(*_):
+            same[0] = False
+            save()
 
         def toggle():
             if split.get() and not backup.get():
@@ -1013,9 +1149,9 @@ class FileView(ttk.Frame):
             save()
 
         layout()
-        for v in (value, backup):
-            v.trace_add("write", save)
-        self.vars = value, backup, split  # 画面が使っている間、消えないように持っておく
+        for v, then in ((value, main_edited), (backup, save), (deploy, deploy_edited)):
+            v.trace_add("write", then)
+        self.vars = value, backup, deploy, split  # 画面が使っている間、消えないように持っておく
         def number():
             entry = rows[last[-1] if split.get() else 0][1]
             if entry.selection_present():
@@ -1025,8 +1161,8 @@ class FileView(ttk.Frame):
 
         # 値の欄が増えても動かないように、欄より上の、選択肢と同じ段に置く
         box = self.top.divide(self.top.group(gap=self.px(8)))
-        look.tip(ttk.Checkbutton(box, text="サイトで分ける", variable=split, command=toggle, style="Icon.TCheckbutton",
-                                 image=look.icon(self, "two"), compound="left"), "メインとバックアップで、別の値にする").pack(side="left")
+        look.tip(ttk.Checkbutton(box, text="用途で分ける", variable=split, command=toggle, style="Icon.TCheckbutton",
+                                 image=look.icon(self, "two"), compound="left"), "メイン、バックアップ、デプロイで、別の値にする").pack(side="left")
         look.button(box, "add", f"{core.CODE_MARK} を、カーソルの位置に入れる", number, "番号を入れる").pack(side="left", padx=(self.px(8), 0))
         place = self._place() or {}
         example = f"（{place['name']}なら {place['code']}）" if place.get("code") else ""
@@ -1034,7 +1170,7 @@ class FileView(ttk.Frame):
 
     def _renew(self, rule):
         """長すぎる値を消して、入力欄を出す。"""
-        rule.update(value="", backup=None)
+        rule.update(value="", backup=None, deploy=None)
         self._rebuild()
 
     def _fits(self, text):
@@ -1064,20 +1200,25 @@ class FileView(ttk.Frame):
             self.after_idle(again)
 
         # 条件が増えても動かないように、選択肢と同じ段に置く
-        self.top.divide(self.top.put(look.button(self.top, "add", "この行を使う拠点・環境・サイトを足す", add, "条件を追加")))
+        self.top.divide(self.top.put(look.button(self.top, "add", "この行を使う条件を足す", add, "条件を追加")))
         if not row["when"]:
             line = self._line()
             line.put(ttk.Label(line, text="使う条件がないので、いつもコメントになります。", foreground=SUB))
         for i, w in enumerate(row["when"]):
             line = self._line()
             part = line.group(gap=8)
-            look.tip(ttk.Label(part, image=look.icon(self, "place")), "この行を使う拠点・環境・サイト").pack(side="left")
-            for key, names, width in (("place", places, 13), ("env", core.ENVS, 9), ("site", core.SITES, 10)):
-                def change(text, w=w, key=key):
-                    w[key] = "" if text == BOTH.get(key) else text
-                    self._changed()
+            look.tip(ttk.Label(part, image=look.icon(self, "place")), "この行を使う拠点と、本番、検証、デプロイのどれで使うか").pack(side="left")
 
-                self._choice(part, w[key] or BOTH.get(key, ""), (BOTH[key], *names) if key in BOTH else names, change, width)
+            def to_place(text, w=w):
+                w["place"] = "" if text == core.ALL_PLACES else text
+                self._changed()
+
+            def to_use(text, w=w):
+                core.set_use(w, text)
+                self._changed()
+
+            self._choice(part, w["place"] or core.ALL_PLACES, (core.ALL_PLACES, *places), to_place, 13)
+            self._choice(part, core.use_of(w) or ANY, (ANY, *core.USES), to_use, 13)
 
             def remove(i=i):
                 del row["when"][i]
@@ -1141,6 +1282,8 @@ class FileView(ttk.Frame):
                     out.append(("使う行がないもの：" + "、".join(state["none"]), False))
                 if state["both"]:
                     out.append(("違う見出しの行が、一緒に有効になるもの：" + "、".join(state["both"]), False))
+                if old := old_whens([rule]):
+                    out.append((old_text(old) + "。", True))
                 out += [(f"{self.where['place'].get()}：{text}。", True) for kind, text in self.notes.get(id(rule), ()) if kind == "many"]
             if error and not state["empty"] and not state["dup"]:
                 out.append((error, True))

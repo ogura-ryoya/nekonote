@@ -1,6 +1,6 @@
 {
   "name": "EAR 一括作成",
-  "description": "元の EAR から、拠点・環境・サイトごとの EAR をまとめて作る",
+  "description": "元の EAR から、拠点・環境・用途ごとの EAR をまとめて作る",
   "entry": "tool.pyw",
   "icon": "app",
   "order": 10

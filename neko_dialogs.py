@@ -61,16 +61,16 @@ def showerror(title, message, parent=None):
     _message(title, message, parent, look.BAD, ("閉じる",))
 
 
-def showinfo(title, message, parent=None):
-    _message(title, message, parent, look.INFO, ("閉じる",))
+def showinfo(title, message, parent=None, more=None):
+    _message(title, message, parent, look.INFO, ("閉じる",), more)
 
 
-def askokcancel(title, message, parent=None):
-    """「OK」なら True。"""
-    return _message(title, message, parent, look.WARN, ("OK", "キャンセル"))
+def askokcancel(title, message, parent=None, more=None):
+    """「OK」なら True。more(入れ物) が返す部品を、文の下に置く。"""
+    return _message(title, message, parent, look.WARN, ("OK", "キャンセル"), more)
 
 
-def _message(title, message, parent, color, buttons):
+def _message(title, message, parent, color, buttons, more=None):
     """文を見せて、閉じるまで待つ。最初のボタンを押したら True。"""
     root = (parent or tk._default_root).winfo_toplevel()
     look.apply(root)
@@ -88,6 +88,7 @@ def _message(title, message, parent, color, buttons):
         window.transient(root)
     body = ttk.Frame(window, padding=px(20))
     body.pack(fill="both", expand=True)
+    body.columnconfigure(1, weight=1)  # 下に幅の広い部品を置いても、印と文を離さない
     size = px(28)
     ring = look.rounded(size, size, size / 2, look.BACK, color, px(2))
     stick, dot = (.5 * size, .27 * size, .5 * size, .56 * size), (.5 * size, .73 * size, .5 * size + .1, .73 * size)
@@ -102,8 +103,10 @@ def _message(title, message, parent, color, buttons):
     window.mark = look.image(root, size, size, pixel)
     ttk.Label(body, image=window.mark).grid(row=0, column=0, sticky="n", padx=(0, px(14)))
     ttk.Label(body, text=message, wraplength=px(440), justify="left").grid(row=0, column=1, sticky="w")
+    if more:
+        more(body).grid(row=1, column=0, columnspan=2, sticky="w", pady=(px(14), 0))
     line = ttk.Frame(body)
-    line.grid(row=1, column=0, columnspan=2, sticky="e", pady=(px(20), 0))
+    line.grid(row=2, column=0, columnspan=2, sticky="e", pady=(px(20), 0))
 
     def done(value):
         answer.append(value)

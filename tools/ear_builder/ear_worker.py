@@ -10,6 +10,7 @@ import queue
 import threading
 
 import ear_core as core
+import ear_keep
 
 
 # ---------------------------------------------------------------- 裏のプロセスで動くもの
@@ -52,7 +53,7 @@ class Jobs:
                 "rules": settings["rules"] if changed else None, "place": self._place(settings)}
 
     def preview(self, settings, jobs):
-        """[(環境, サイト, 拠点, 違い, 注意, エラー)]。違いには、強調する部分も付ける。"""
+        """[(環境, 用途, 拠点, 違い, 注意, エラー)]。違いには、強調する部分も付ける。"""
         files = self._base(settings)[2]
         out = []
         for env, site, b in jobs:
@@ -64,27 +65,46 @@ class Jobs:
         return out
 
     def existing(self, settings, jobs):
-        """作成済みの数。出力先に問題があれば止める。別の書き方で同じ場所を指すものも、ここで見つける。"""
+        """作成済みのものの名前。出力先に問題があれば止める。別の書き方で同じ場所を指すものも、ここで見つける。"""
         for e in core.output_errors(settings, jobs, os.path.realpath).values():
             raise e
-        return sum(os.path.exists(core.output_path(settings, b, env, site)) for env, site, b in jobs)
+        return [core.job_name(env, site, b) for env, site, b in jobs if os.path.exists(core.output_path(settings, b, env, site))]
 
-    def create(self, settings, jobs):
-        """まとめて作る。1 つ終わるごとに step で (成功したか, 文) を送り、成功した数を返す。"""
+    def create(self, settings, jobs, keep):
+        """まとめて作る。上書きする前の EAR は、keep のフォルダに控える。1 つ終わるごとに step で (成功したか, 文) を送る。
+
+        (成功した数, 控えを取って上書きした数, 前と同じ内容だった数) を返す。
+        """
         _, data, files = self._base(settings)
-        ok = 0
+        ok, run = 0, ear_keep.Run(keep)
         for env, site, b in jobs:
             name = core.job_name(env, site, b)
             try:
-                notes = []
-                path = core.create(data, files, settings, b, env, site, notes)
+                notes, kept = [], []
+                path = core.create(data, files, settings, b, env, site, notes,
+                                   lambda path, body: kept.append(run.save(name, path, body)))
                 ok += 1
-                self.step((True, f"作成 {name} → {path}" + "".join(f"\n  注意：{x}" for x in notes)))
+                self.step((True, f"作成 {name} → {path}" + "".join(f"\n  上書き前の控え：{x}" for x in kept if x)
+                                  + ("\n  前と同じ内容でした（控えは取っていません）" if path in run.same else "") + "".join(f"\n  注意：{x}" for x in notes)))
             except core.ToolError as e:
                 self.step((False, f"失敗 {name}：{e}"))
             except Exception as e:  # 想定外でも残りは続ける
                 self.step((False, f"失敗 {name}：[E99] 想定外のエラー（{type(e).__name__}）"))
-        return ok
+        return ok, len(run.book["items"]), len(run.same)
+
+    def undo_look(self, keep, base):
+        """最後に上書きした回の記録と、それぞれが今入れ替えられるか。"""
+        return ear_keep.look(keep, base)
+
+    def undo(self, keep, base):
+        """最後に上書きした回の EAR を、控えとまとめて入れ替える。step で (成功したか, 文) を送る。"""
+        why = {ear_keep.CHANGED: "あとから変わっているため、そのままにしました", ear_keep.GONE: "出力先にないため、何もしていません",
+               ear_keep.BASE: "今の元の EAR なので、そのままにしました"}
+
+        def step(ok, item, state):
+            self.step((ok, f"戻しました {item['name']} → {item['path']}" if ok else f"未変更 {item['name']}：{why.get(state, state)}"))
+
+        return ear_keep.swap(keep, base, step)
 
     def detect(self, settings, name=None):
         """(元の EAR の拠点名, 候補)。name がなければ中身から判定する。"""

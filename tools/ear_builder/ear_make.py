@@ -2,7 +2,6 @@
 
 数が多くても軽いように、部品を並べずに 1 枚の絵として描く。
 """
-import os
 import tkinter as tk
 from tkinter import font as tkfont
 from tkinter import ttk
@@ -34,18 +33,17 @@ def fit(text, font, width, tail=False):
 
 
 class Matrix(tk.Canvas):
-    """作るものを選ぶ表。縦が拠点、横が環境とサイト。
+    """作るものを選ぶ表。縦が拠点、横が環境と用途。
 
-    names は拠点の名前、picks は選んだものの集合 {(環境, サイト, 拠点)}。変えたら on_change() を呼ぶ。
-    own(環境, サイト, 拠点) が真なら、出力先を個別に決めた印を付ける。
+    names は拠点の名前、picks は選んだものの集合 {(環境, 用途, 拠点)}。変えたら on_change() を呼ぶ。
     """
     COLUMNS = [(env, site) for env in core.ENVS for site in core.SITES]
 
-    def __init__(self, parent, zoom, picks, own, on_change):
+    def __init__(self, parent, zoom, picks, on_change):
         super().__init__(parent, bg=look.DEEP, highlightthickness=0, height=1, width=1, takefocus=1)
         self.px = lambda n: round(n * zoom)
         self.font = tkfont.Font(family=look.FONT, size=10)
-        self.names, self.picks, self.own, self.on_change = [], picks, own, on_change
+        self.names, self.picks, self.on_change = [], picks, on_change
         self.most, self.first = 10, 0  # 一度に見せる拠点の数と、一番上に見せている拠点
         self.over = None  # マウスの下のます (拠点の番号, 列の番号)。見出しは None
         self.at = (0, 0)  # 矢印キーで動かすます
@@ -111,10 +109,7 @@ class Matrix(tk.Canvas):
                 x, on = pad + named + c * wide, (env, site, name) in self.picks
                 box(x, y, wide, tall, (r, c), look.TINT if on else look.BACK)
                 if on:
-                    own = self.own(env, site, name)
-                    self._icon(x + wide / 2 - (self.px(12) if own else 0), y + tall / 2, "ok", look.MAIN)
-                    if own:
-                        self._icon(x + wide / 2 + self.px(12), y + tall / 2, "folder", look.MAIN)
+                    self._icon(x + wide / 2, y + tall / 2, "ok", look.MAIN)
         if rows < len(self.names):  # 見えていない拠点があるとき、右端に今の場所を出す
             room, x = rows * tall, self.winfo_width() - self.px(3)
             y = pad + top + room * self.first / len(self.names)
@@ -193,15 +188,61 @@ class Matrix(tk.Canvas):
         return "break"
 
 
-class Outputs(ttk.Frame):
-    """まとめて入れるフォルダと、1 個ずつの出力先。場所を押すと、その場で書き換えられる。
+class Chart(ttk.Frame):
+    """確認の小窓に置く表。縦が拠点、横が環境と用途。押すところはない。
 
-    fill の base は、まとめて入れるフォルダ。on_edit の目印が BASE のときは、これを変える。目印はほかに (環境, サイト, 拠点)。
-    fill の rows は [(目印, 名前, 場所, 個別に決めたか, 問題があるか)]。
-    on_edit(目印, 文字) は書き換えたとき、on_edit(目印, None) は元に戻すとき。on_pick(目印) はフォルダを選ぶとき。
+    cells は {(環境, 用途, 拠点): (文字, 文字の色, 背景の色)}。省略はせず、長い拠点の名前は折り返す。
+    most（高さ）に入りきらないときだけ、見出しを残して縦に動かせるようにする。
     """
 
-    BASE = "base"
+    def __init__(self, parent, zoom, cells, most):
+        super().__init__(parent)
+        px, font = lambda n: round(n * zoom), tkfont.Font(family=look.FONT, size=10)
+        names = list(dict.fromkeys(name for _, _, name in cells))
+        named = min(max(map(font.measure, names)), px(180)) + px(20)
+        wide = max(font.measure(x) for x in (*core.SITES, *(c[0] for c in cells.values()))) + px(16)
+        across, tall = named + wide * len(Matrix.COLUMNS), px(28)
+        head = tk.Canvas(self, width=across, height=tall * 2, bg=look.DEEP, highlightthickness=0)
+        head.grid(row=0, column=0)
+        self.canvas = c = tk.Canvas(self, width=across, bg=look.DEEP, highlightthickness=0, yscrollincrement=tall)
+        c.grid(row=1, column=0)
+        many = len(core.SITES)
+        for i, env in enumerate(core.ENVS):
+            head.create_text(named + wide * many * (i + .5), tall / 2, text=env, font=font, fill=look.TEXT)
+        for i, (_, site) in enumerate(Matrix.COLUMNS):
+            head.create_text(named + wide * (i + .5), tall * 1.5, text=site, font=font, fill=look.SUB)
+        y = 0
+        for name in names:
+            label = c.create_text(px(10), y + px(5), anchor="nw", text=name, font=font, fill=look.TEXT, width=named - px(16))
+            _, top, _, bottom = c.bbox(label)
+            high = max(tall, bottom - top + px(8))
+            c.coords(label, px(10), y + (high - bottom + top) / 2)
+            for i, (env, site) in enumerate(Matrix.COLUMNS):
+                x = named + wide * i
+                text, color, back = cells.get((env, site, name), ("", look.SUB, look.BACK))
+                block(c, x + 1, y + 1, x + wide - 2, y + high - 2, px(5), back)
+                c.create_text(x + wide / 2, y + high / 2, text=text, font=font, fill=color)
+            y += high
+        for t, bottom in ((head, tall * 2), (c, y)):  # 本番と検証の間
+            x = named + wide * many
+            t.create_line(x - 1, 0, x - 1, bottom, fill=look.LIT)
+        c.configure(height=min(y, most), scrollregion=(0, 0, across, y))
+        if y > most:
+            bar = ttk.Scrollbar(self, command=c.yview)
+            bar.grid(row=1, column=1, sticky="ns")
+            c.configure(yscrollcommand=bar.set)
+            window = self.winfo_toplevel()
+            window.bind("<MouseWheel>", lambda e: c.yview_scroll(round(-e.delta / 120), "units"))
+            for key, step in (("Up", -1), ("Down", 1)):
+                window.bind(f"<{key}>", lambda e, n=step: c.yview_scroll(n, "units"))
+
+
+class Outputs(ttk.Frame):
+    """1 個ずつの出力先。場所を押すと、その場で書き換えられる。
+
+    fill の rows は [(目印, 名前, 場所, 問題があるか)]。場所が空なら、まだ決まっていない。
+    on_edit(目印, 文字) は書き換えたとき、on_pick(目印) はフォルダを選ぶとき。
+    """
 
     def __init__(self, parent, zoom, on_edit, on_pick, allowed):
         super().__init__(parent)
@@ -215,15 +256,6 @@ class Outputs(ttk.Frame):
         self.paper = c = tk.Canvas(self, bg=look.DEEP, highlightthickness=0, height=1, width=1, takefocus=1, yscrollincrement=1)
         bar = ttk.Scrollbar(self, command=self._scroll)
         c.configure(yscrollcommand=bar.set)
-        top = ttk.Frame(self)
-        top.pack(side="top", fill="x", pady=(0, self.px(8)))
-        ttk.Label(top, text="まとめて入れるフォルダ").pack(side="left", padx=(0, self.px(10)))
-        look.button(top, "open", "まとめて入れるフォルダを選ぶ", lambda: self.allowed() and self.on_pick(self.BASE)).pack(side="right")
-        self.base, self.folder = "", look.tip(ttk.Entry(top, width=10), "この中に、環境／サイト／拠点のフォルダを作って入れます")
-        self.folder.pack(side="left", fill="x", expand=True, padx=(0, self.px(6)))
-        self.folder.bind("<Return>", lambda e: (self.commit_base(), "break")[1])
-        self.folder.bind("<Escape>", lambda e: self._show_base())
-        self.folder.bind("<FocusOut>", lambda e: self.commit_base())
         self.note.pack(side="bottom", fill="x", pady=(self.px(6), 0))
         bar.pack(side="right", fill="y")
         c.pack(side="left", fill="both", expand=True)
@@ -240,50 +272,30 @@ class Outputs(ttk.Frame):
         c.bind("<FocusIn>", lambda e: self._focus(True))
         c.bind("<FocusOut>", lambda e: self._focus(False))
 
-    def _show_base(self):
-        self.folder.delete(0, "end")
-        self.folder.insert(0, self.base)
-        self.folder.xview_moveto(1)
-
-    def commit_base(self):
-        """まとめて入れるフォルダを書き換えていたら、反映する。"""
-        text = self.folder.get()
-        if text != self.base:
-            if self.allowed():
-                self.base = text
-                self.on_edit(self.BASE, text)
-            else:
-                self._show_base()
-
-    def fill(self, base, rows, note, empty):
+    def fill(self, rows, note, empty):
         self.commit()
-        if base != self.base or self.folder.get() != base:
-            self.base = base
-            self._show_base()
         self.rows, self.empty = rows, empty
         self.at = max(0, min(self.at, len(rows) - 1))
         self.note.configure(text="⚠ " + note if note else "")
         self.draw()
 
     def _sizes(self):
-        """(行の高さ, 場所の欄の左, 右, フォルダを選ぶ印の真ん中, 戻す印の真ん中)"""
+        """(行の高さ, 場所の欄の左, 右, フォルダを選ぶ印の真ん中)"""
         wide, icon = self.paper.winfo_width(), self.px(30)
         named = max([self.font.measure(r[1]) for r in self.rows] or [0]) + self.px(24)
         left = min(named, round(wide * .45))
-        return self.px(34), left, wide - 2 * icon - self.px(8), wide - icon * 1.5 - self.px(4), wide - icon * .5 - self.px(4)
+        return self.px(34), left, wide - icon - self.px(8), wide - icon * .5 - self.px(4)
 
     def draw(self):
         c = self.paper
         c.delete("paint")
         if c.winfo_width() < 10:
             return
-        tall, left, right, pick, back = self._sizes()
+        tall, left, right, pick = self._sizes()
         pad = self.px(4)
         if not self.rows:
             c.create_text(self.px(12), self.px(20), anchor="w", text=self.empty, font=self.font, fill=look.SUB, tags="paint")
-        for i, (key, name, folder, own, bad) in enumerate(self.rows):
-            # まとめて入れるフォルダは上に出ているので、その中のものは続きだけにする
-            shown = folder if own else os.sep.join(("…", *key)) if folder else "まだ決まっていません"
+        for i, (_, name, folder, bad) in enumerate(self.rows):
             y = pad + i * tall
             c.create_text(self.px(12), y + tall / 2, anchor="w", font=self.font, fill=look.TEXT, tags="paint",
                           text=fit(name, self.font, left - self.px(18)))
@@ -292,39 +304,35 @@ class Outputs(ttk.Frame):
             c.itemconfigure(block(c, left, y + self.px(3), right, y + tall - self.px(3), self.px(6), look.EDGE if lit else look.RAISED, edge),
                             tags="paint")
             c.create_text(left + self.px(8), y + tall / 2, anchor="w", font=self.font, tags="paint",
-                          fill=look.MAIN if own else look.SUB, text=fit(shown, self.font, right - left - self.px(16), tail=True))
-            for x, part, sign in ((pick, "pick", "open"), (back, "back", "undo")):
-                if part == "pick" or own:
-                    on = self.over == (i, part)
-                    if on:
-                        c.itemconfigure(block(c, x - self.px(13), y + self.px(3), x + self.px(13), y + tall - self.px(3), self.px(6), look.EDGE, look.LIT),
-                                        tags="paint")
-                    c.create_image(round(x), round(y + tall / 2), image=look.picture(c, sign, look.TEXT if on else look.SUB), tags="paint")
+                          fill=look.TEXT if folder else look.SUB, text=fit(folder or "まだ決まっていません", self.font, right - left - self.px(16), tail=True))
+            on = self.over == (i, "pick")
+            if on:
+                c.itemconfigure(block(c, pick - self.px(13), y + self.px(3), pick + self.px(13), y + tall - self.px(3), self.px(6), look.EDGE, look.LIT),
+                                tags="paint")
+            c.create_image(round(pick), round(y + tall / 2), image=look.picture(c, "open", look.TEXT if on else look.SUB), tags="paint")
         c.configure(scrollregion=(0, 0, c.winfo_width(), max(c.winfo_height(), 2 * pad + len(self.rows) * tall)))
         if self.entry:
             self._put_entry()
 
     def _spot(self, x, y):
-        """その場所の (行, 部分)。部分は path（場所）、pick（フォルダを選ぶ）、back（元に戻す）。"""
-        tall, left, right, pick, back = self._sizes()
+        """その場所の (行, 部分)。部分は path（場所）か pick（フォルダを選ぶ）。"""
+        tall, left, right, pick = self._sizes()
         i = int((self.paper.canvasy(y) - self.px(4)) // tall)
         if not 0 <= i < len(self.rows):
             return None
         if left <= x <= right:
             return i, "path"
-        if abs(x - pick) <= self.px(15):
-            return i, "pick"
-        return (i, "back") if self.rows[i][3] and abs(x - back) <= self.px(15) else None
+        return (i, "pick") if abs(x - pick) <= self.px(15) else None
 
     def _hint(self):
         """マウスの下にある部分の名前と、その場所。"""
         if not self.over or self.over[0] >= len(self.rows):
             return None
         i, part = self.over
-        tall, left, right, pick, back = self._sizes()
+        tall, left, right, pick = self._sizes()
         y = self.px(4) + i * tall - self.paper.canvasy(0)
-        x = {"path": (left + right) / 2, "pick": pick, "back": back}[part]
-        text = {"path": self.rows[i][2] or "押すと入力できます", "pick": "フォルダを選ぶ", "back": "まとめて入れるフォルダに戻す"}[part]
+        x = {"path": (left + right) / 2, "pick": pick}[part]
+        text = {"path": self.rows[i][2] or "押すと入力できます", "pick": "フォルダを選ぶ"}[part]
         return text, (round(x), round(y), 0, tall)
 
     def _hover(self, spot):
@@ -344,10 +352,8 @@ class Outputs(ttk.Frame):
             key = self.rows[spot[0]][0]
             if spot[1] == "path":
                 self.edit(spot[0])
-            elif spot[1] == "pick":
-                self.on_pick(key)
             else:
-                self.on_edit(key, None)
+                self.on_pick(key)
         return "break"
 
     # ---- その場での書き換え
@@ -374,14 +380,13 @@ class Outputs(ttk.Frame):
         return "break"
 
     def _put_entry(self):
-        tall, left, right, _, _ = self._sizes()
+        tall, left, right, _ = self._sizes()
         self.paper.delete("entry")
         self.paper.create_window(left, self.px(4) + self.at * tall + self.px(2), anchor="nw", window=self.entry, tags="entry",
                                  width=right - left, height=tall - self.px(4))
 
     def commit(self, keep=True):
         """書き換えの途中なら終わらせる。keep が偽なら取りやめる。"""
-        self.commit_base()
         if not self.entry:
             return
         entry, key, self.entry, self.editing = self.entry, self.editing, None, None

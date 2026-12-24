@@ -20,7 +20,9 @@ CODE_MARK, OLD_MARK = "{番号}", "{コード}"  # 値の中の、拠点の番�
 ENVS = ("本番", "検証")
 ALL_PLACES = "全拠点"  # 条件の拠点が空のとき（拠点を問わないとき）の呼び方
 FIRST_ENV = "検証"  # ファイルの画面で、変更後に最初に表示するほう
-SITES = ("メイン", "バックアップ")
+SITES = ("メイン", "バックアップ", "デプロイ")
+BACKUP, DEPLOY = SITES[1:]
+USES = (*ENVS, DEPLOY)  # 使う条件で選ぶもの。空なら、すべてで使う
 NO_TITLE = "（見出しなし）"
 ARCHIVES = (".war", ".jar", ".rar", ".ear")
 VERSION = 2
@@ -35,7 +37,7 @@ class ToolError(Exception):
 
     def __init__(self, code, message):
         super().__init__(f"[{code}] {message}")
-        self.code = code
+        self.code, self.message = code, message
 
 
 # ---------------------------------------------------------------- 設定
@@ -44,8 +46,7 @@ def default_settings():
     return {
         "version": VERSION,
         "base_ear": "",
-        "output_dir": "",  # まとめて入れるフォルダ。この下に、環境/サイト/拠点のフォルダを作る
-        "outputs": [],  # 個別に決めた出力先 {"env", "site", "place", "dir"}
+        "outputs": [],  # 出力先 {"env", "site", "place", "dir"}
         "places": [],  # 拠点 {"name": 名前, "code": 番号, "alias": 以前の設定にあった呼び名}
         "rules": [],
     }
@@ -78,9 +79,21 @@ def load_settings(path):
             b["name"], b["code"], b["alias"]
         for o in merged["outputs"]:
             o["env"], o["site"], o["place"], o["dir"] + ""
+        _spread_folder(merged)
         return merged
     except (ValueError, TypeError, KeyError, AttributeError, UnicodeDecodeError) as e:
         raise ToolError("E01", "設定ファイルの形式が正しくありません。") from e
+
+
+def _spread_folder(settings):
+    """以前の「まとめて入れるフォルダ」を、1 個ずつの出力先に直す。個別に決めてあったものは、そのまま残す。"""
+    folder = settings.pop("output_dir", "")
+    if folder:
+        for place in settings["places"]:
+            for env in ENVS:
+                for site in SITES:
+                    if own_folder(settings, place, env, site) is None:
+                        set_folder(settings, place, env, site, os.path.join(folder, env, site, place["name"]))
 
 
 def keep_old(path):
@@ -385,7 +398,7 @@ def prop_line(lines, rule):
 
 def known_values(rule, was):
     """元の値とみなす形。元の EAR が、このツールで作ったほかの拠点のものでもよいように、登録した値の形も含める。"""
-    return [re.escape(was)] + [re.escape(v).replace(re.escape(CODE_MARK), ".+") for v in (rule.get("value"), rule.get("backup")) if v]
+    return [re.escape(was)] + [re.escape(v).replace(re.escape(CODE_MARK), ".+") for v in (rule.get("value"), rule.get("backup"), rule.get("deploy")) if v]
 
 
 def row_mark(secs, key, nth):
@@ -534,6 +547,16 @@ def _when(names, env="", site=""):
     return [{"place": n, "env": env, "site": site} for n in names]
 
 
+def use_of(when):
+    """条件の、拠点以外の部分を USES の言葉で返す。すべてで使うなら空。以前の形なら「本番・メイン」のような、USES にない言葉になる。"""
+    return "・".join(x for x in (when["env"], when["site"]) if x)
+
+
+def set_use(when, use):
+    """条件の、拠点以外の部分を変える。use は USES のどれかか、空。"""
+    when.update(env=use if use in ENVS else "", site=use if use == DEPLOY else "")
+
+
 def key_rows(secs, key):
     """そのキーの行を、書かれた順に [(見出し, 説明, 行)] で返す。"""
     return [(title, desc, r) for title, entries in secs for desc, rows in entries for r in rows if r.key == key]
@@ -558,9 +581,13 @@ def by_key(secs):
 def guess_rows(secs, key, places):
     """そのキーの行に、読み取れた拠点を仮に割り当てる。拠点が書かれていない見出しの中は、触らないことにする。
 
-    拠点がどこにも書かれておらず、環境やサイトだけで行が分かれているときは、拠点を問わない条件にする。
+    拠点がどこにも書かれておらず、本番、検証、デプロイだけで行が分かれているときは、拠点を問わない条件にする。
+    「デプロイ」は説明の文にも出やすい言葉なので、行のすぐ上の説明だけを見る。どの行にも書かれているときと、
+    本番のデプロイと検証のデプロイに分かれているときは、デプロイの行とはみなさない。
     """
-    parts, by_env = [], []
+    parts, by_env, rows = [], [], key_rows(secs, key)
+    envs = {_one_of(ENVS, title, desc) for title, desc, _ in rows if DEPLOY in desc}
+    deploy = not all(DEPLOY in desc for _, desc, _ in rows) and not envs >= set(ENVS)
     for title, entries in secs:
         entries = _only(entries, key)
         if not entries:
@@ -569,7 +596,7 @@ def guess_rows(secs, key, places):
         names = {id(r): n for n, rows in _owners(entries, places, guess_method(entries, places)) for r in rows}
         part, reads = [], []
         for desc, rows in entries:
-            env, site = _one_of(ENVS, title, desc), _one_of(SITES, title, desc)
+            env, site = ("", DEPLOY) if deploy and DEPLOY in desc else (_one_of(ENVS, title, desc), "")
             for r in rows:
                 codes = _codes_in(r.value, places)
                 found = names[id(r)] or _names_in(desc, places) or ([by_code[codes[0]]] if len(codes) == 1 else [])
@@ -613,8 +640,12 @@ def is_current(rule, secs):
 
 
 def _hits(rows, place, env, site):
-    return [r for r in rows if not r["keep"] and any(
-        w["place"] in ("", place) and w["env"] in ("", env) and w["site"] in ("", site) for w in r["when"])]
+    """条件に合う行。デプロイ用では、「デプロイ」と決めた行が合えばそれだけにし、なければほかの行を使う。"""
+    def fit(*sites):
+        return [r for r in rows if not r["keep"] and any(
+            w["place"] in ("", place) and w["env"] in ("", env) and w["site"] in sites for w in r["when"])]
+
+    return site == DEPLOY and fit(site) or fit("", site)
 
 
 def pick_lines(secs, rule, place, env, site):
@@ -657,19 +688,18 @@ def has_rows(rows):
 
 
 def _combos(place, pairs):
-    """(環境, サイト) の集まりを、読みやすくまとめる。"""
+    """(環境, 用途) の集まりを、使う条件と同じ言葉でまとめる。"""
     pairs = set(pairs)
     if len(pairs) == len(ENVS) * len(SITES):
         return [place]
     out = []
     for e in ENVS:
-        if all((e, s) in pairs for s in SITES):
+        if all((e, s) in pairs for s in SITES if s != DEPLOY):
             out.append(f"{place}・{e}")
             pairs -= {(e, s) for s in SITES}
-    for s in SITES:
-        if all((e, s) in pairs for e in ENVS):
-            out.append(f"{place}・{s}")
-            pairs -= {(e, s) for e in ENVS}
+    if all((e, DEPLOY) in pairs for e in ENVS):
+        out.append(f"{place}・{DEPLOY}")
+        pairs -= {(e, DEPLOY) for e in ENVS}
     return out + [f"{place}・{e}・{s}" for e in ENVS for s in SITES if (e, s) in pairs]
 
 
@@ -846,8 +876,9 @@ def compare(a, b):
 
 def rule_value(rule, place, site):
     value = rule.get("value", "")
-    if site == "バックアップ" and rule.get("backup") is not None:
-        value = rule["backup"]
+    own = rule.get({BACKUP: "backup", DEPLOY: "deploy"}.get(site))  # なければメインと同じ
+    if own is not None:
+        value = own
     if CODE_MARK in value and not place["code"]:
         raise ToolError("E16", f"{place['name']}の番号が、拠点の一覧に入っていません。")
     return value.replace(CODE_MARK, place["code"])
@@ -1041,17 +1072,17 @@ def job_name(env, site, place):
 
 
 def own_folder(settings, place, env, site):
-    """個別に決めた出力先。決めていなければ None。"""
+    """決めた出力先。まだなら None。"""
     return next((o["dir"] for o in settings["outputs"]
                  if (o["env"], o["site"], o["place"]) == (env, site, place["name"])), None)
 
 
 def describe_jobs(names, picks):
-    """作るもの {(環境, サイト, 拠点の名前)} を短い文にする。names は登録済みの拠点の名前。"""
+    """作るもの {(環境, 用途, 拠点の名前)} を短い文にする。names は登録済みの拠点の名前。"""
     parts = []
     for env in ENVS:
         sites = {site: [n for n in names if (env, site, n) in picks] for site in SITES}
-        same = sites[SITES[0]] == sites[SITES[1]]
+        same = all(x == sites[SITES[0]] for x in sites.values())
         for site in SITES[:1] if same else SITES:
             chosen = sites[site]
             if chosen:
@@ -1068,28 +1099,19 @@ def clean_folder(text):
     return os.path.normpath(text) if text else ""
 
 
-def usual_folder(settings, place, env, site):
-    """まとめて入れるフォルダの下に作る場所。まとめて入れるフォルダがなければ空。"""
-    return os.path.normpath(os.path.join(settings["output_dir"], env, site, place["name"])) if settings["output_dir"] else ""
-
-
 def set_folder(settings, place, env, site, folder):
-    """出力先を個別に決める。None か、まとめて入れるフォルダの中の決まった場所なら、個別の指定をなくす。"""
-    if folder is not None:
-        folder = clean_folder(folder)
-        usual = usual_folder(settings, place, env, site)
-        if usual and os.path.normcase(folder) == os.path.normcase(os.path.normpath(usual)):
-            folder = None
-    key = env, site, place["name"]
+    """出力先を決める。空なら、まだ決めていない状態に戻す。"""
+    key, folder = (env, site, place["name"]), clean_folder(folder)
     settings["outputs"] = [o for o in settings["outputs"] if (o["env"], o["site"], o["place"]) != key]
-    if folder is not None:
+    if folder:
         settings["outputs"].append({"env": env, "site": site, "place": place["name"], "dir": folder})
 
 
 def output_path(settings, place, env, site):
-    own = own_folder(settings, place, env, site)
-    return os.path.join(usual_folder(settings, place, env, site) if own is None else own,
-                        os.path.basename(settings["base_ear"]))
+    folder = own_folder(settings, place, env, site)
+    if not folder:
+        raise ToolError("E72", "出力先が、まだ決まっていないものがあります。")
+    return os.path.join(folder, os.path.basename(settings["base_ear"]))
 
 
 def output_errors(settings, jobs, real=os.path.normpath):
@@ -1097,12 +1119,10 @@ def output_errors(settings, jobs, real=os.path.normpath):
     found, seen = {}, {}
     base = os.path.normcase(real(settings["base_ear"])) if settings["base_ear"] else None
     for i, (env, site, place) in enumerate(jobs):
-        own = own_folder(settings, place, env, site)
-        if own is None and not settings["output_dir"]:
-            found[i] = ToolError("E72", "出力先を選んでください。")
-        elif own == "":
-            found[i] = ToolError("E81", "出力先が空です。")
-        elif not os.path.isabs(folder := settings["output_dir"] if own is None else own) or folder.lower().endswith(".ear"):
+        folder = own_folder(settings, place, env, site)
+        if not folder:
+            found[i] = ToolError("E72", "出力先が、まだ決まっていないものがあります。")
+        elif not os.path.isabs(folder) or folder.lower().endswith(".ear"):
             found[i] = ToolError("E81", "出力先には、C: などから始まるフォルダの場所を入れてください。")
         else:
             path = os.path.normcase(real(output_path(settings, place, env, site)))
@@ -1121,8 +1141,48 @@ def tmp_prefix(pid):
     return f"nekonote-{pid}-"
 
 
-def create(data, files, settings, place, env, site, notes=None):
-    """1 つ作って保存し、保存先のパスを返す。notes（リスト）を渡すと、注意を足す。"""
+def write_file(path, data):
+    """別の名前で最後まで書いてから、入れ替える。途中で失敗しても、前のファイルは変わらない。"""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=tmp_prefix(os.getpid()), suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        replace_file(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
+
+
+def same_file(path, data):
+    """中身が data と同じか。読めなければ、違うとみなす。"""
+    try:
+        return read_bytes(path) == data
+    except ToolError:
+        return False
+
+
+def write_checked(path, data, old=None):
+    """EAR を書いて、読み直して確かめる。違っていたら、前の中身（old）に戻してから知らせる。"""
+    try:
+        write_file(path, data)
+    except OSError as e:
+        raise ToolError("E67", "保存できません。出力先と、同じ EAR が使用中でないかを確認してください。") from e
+    if same_file(path, data):
+        return
+    said = "保存した EAR を読み直したところ、内容が違っていました。"
+    if old is None:
+        raise ToolError("E69", said + "もう一度作成してください。")
+    try:
+        write_file(path, old)
+    except OSError:
+        pass
+    raise ToolError("E69", said + ("前の EAR に戻しました。" if same_file(path, old) else "前の EAR に戻せませんでした。"))
+
+
+def create(data, files, settings, place, env, site, notes=None, save=write_checked):
+    """1 つ作って保存し、保存先のパスを返す。notes（リスト）を渡すと、注意を足す。save(場所, 中身) で書き込む。"""
     changes, _, said = plan(files, settings, place, env, site)
     if notes is not None:
         notes += [f"{p.split('/')[-1]} {x}" for p, _, x in said]
@@ -1132,21 +1192,7 @@ def create(data, files, settings, place, env, site, notes=None):
     result = rewrite(data, changes) if changes else data
     if {p for p, _ in compare(data, result)} != set(changes):
         raise ToolError("E66", "作成後の確認で、予定外の違いが見つかったため中止しました。")
-    try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=tmp_prefix(os.getpid()), suffix=".tmp")
-        try:
-            with os.fdopen(fd, "wb") as f:
-                f.write(result)
-            replace_file(tmp, path)
-        except BaseException:
-            if os.path.exists(tmp):
-                os.remove(tmp)
-            raise
-    except OSError as e:
-        raise ToolError("E67", "保存できません。出力先と、同じ EAR が使用中でないかを確認してください。") from e
-    if read_bytes(path) != result:
-        raise ToolError("E69", "保存した EAR を読み直したところ、内容が違っていました。もう一度作成してください。")
+    save(path, result)
     return path
 
 

@@ -20,6 +20,12 @@ def active(text, key=None):
             if l.kind == "kv" and key in (None, l.key)]
 
 
+def put_all(settings, folder):
+    """すべての出力先を、folder の下に 1 個ずつ決める。"""
+    for env, site, b in itertools.product(core.ENVS, core.SITES, settings["places"]):
+        core.set_folder(settings, b, env, site, os.path.join(folder, env, site, b["name"]))
+
+
 class Base(unittest.TestCase):
     def err(self, code, fn, *a, **k):
         with self.assertRaises(core.ToolError) as cm:
@@ -169,10 +175,42 @@ class PickTest(Base):
     def test_check(self):
         r = self.rule(self.SRC, "k", [("拠点A", "", "")], [("拠点A", "本番", "")], [("拠点B", "検証", "メイン")])
         got = core.check_rows(r["rows"], P[:3])
-        self.assertEqual(got, {"none": ["拠点B・本番", "拠点B・検証・バックアップ", "拠点C"], "dup": ["拠点A・本番"], "both": [], "empty": False})
+        self.assertEqual(got, {"none": ["拠点B・本番", "拠点B・検証・バックアップ", "拠点B・検証・デプロイ", "拠点C"], "dup": ["拠点A・本番"], "both": [], "empty": False})
         self.err("E46", self.pick, self.SRC, r, A, "本番")
         self.err("E45", self.pick, self.SRC, self.rule(self.SRC, "k"))
         self.assertTrue(core.check_rows(self.rule(self.SRC, "k")["rows"], P)["empty"])
+
+    def test_deploy(self):
+        """デプロイ用では、「デプロイ」の行を優先する。合うものがなければ、用途を問わない行を使う。"""
+        r = self.rule(self.SRC, "k", [("", "本番", "")], [("", "検証", "")], [("", "", "デプロイ")])
+        for env, usual in (("本番", "k=1"), ("検証", "k=2")):
+            for site, want in (("メイン", usual), ("バックアップ", usual), ("デプロイ", "k=3")):
+                self.assertEqual(active(self.pick(self.SRC, r, B_, env, site)), [want, "z=0"])
+        self.assertEqual(core.check_rows(r["rows"], P), {"none": [], "dup": [], "both": [], "empty": False})
+        r["rows"][2]["when"][0]["env"] = "本番"  # 本番のデプロイだけを分ける
+        self.assertEqual(active(self.pick(self.SRC, r, A, "本番", "デプロイ")), ["k=3", "z=0"])
+        self.assertEqual(active(self.pick(self.SRC, r, A, "検証", "デプロイ")), ["k=2", "z=0"])
+        r = self.rule(self.SRC, "k", [("拠点A", "本番", "")], [("拠点A", "検証", "")], [("拠点B", "", "メイン")])
+        self.assertEqual(active(self.pick(self.SRC, r, A, "本番", "デプロイ")), ["k=1", "z=0"])
+        self.assertEqual(active(self.pick(self.SRC, r, A, "検証", "デプロイ")), ["k=2", "z=0"])
+        self.assertEqual(active(self.pick(self.SRC, r, B_, "検証", "デプロイ")), ["z=0"])  # メインだけの行は使わない
+        r = self.rule(self.SRC, "k", [("", "", "")], [("", "", "デプロイ")], [("", "本番", "デプロイ")])
+        self.err("E46", self.pick, self.SRC, r, A, "本番", "デプロイ")
+        self.assertEqual(core.check_rows(r["rows"], P)["dup"], ["全拠点・本番・デプロイ"])
+
+    def test_use(self):
+        """使う条件は、本番、検証、デプロイ、すべてから選ぶ。以前のメインなどの条件は、選び直すまで変わらない。"""
+        w = {"place": "拠点A", "env": "本番", "site": "メイン"}
+        self.assertEqual(core.use_of(w), "本番・メイン")
+        for use, env, site in (("本番", "本番", ""), ("検証", "検証", ""), ("デプロイ", "", "デプロイ"), ("すべて", "", "")):
+            core.set_use(w, use)
+            self.assertEqual(w, {"place": "拠点A", "env": env, "site": site})
+            self.assertEqual(core.use_of(w), "" if use == "すべて" else use)
+
+    def test_missing_words(self):
+        """足りないところも、使う条件と同じ言葉で知らせる。"""
+        r = self.rule(self.SRC, "k", [("", "検証", "")], [("", "", "デプロイ")], None)
+        self.assertEqual(core.check_rows(r["rows"], P)["none"], ["全拠点・本番"])
 
     def test_keep(self):
         r = self.rule(self.SRC, "k", None, [("拠点B", "", "")])
@@ -249,7 +287,7 @@ class GuessTest(Base):
         self.assertEqual(got, [f"{b['name']}・{e}" for e in core.ENVS for b in P[:5]])
         self.assertEqual(self.guess(make_sample.by_name(), "shared.id"), [b["name"] for b in P])
         self.assertEqual(self.guess("#拠点A用 本番 メイン\n#k=1\n#拠点A・拠点B 検証\n#k=2\n", "k"),
-                         ["拠点A・本番・メイン", "拠点A・検証、拠点B・検証"])
+                         ["拠点A・本番", "拠点A・検証、拠点B・検証"])
 
     def test_other_heading_is_left(self):
         bar = make_sample.BAR
@@ -262,6 +300,14 @@ class GuessTest(Base):
         self.assertEqual(self.guess("#本番用\nk=1\n#本番用\n#k=2\n", "k"), ["", ""])
         self.assertEqual(self.guess("#本番 A\nk=1\n#本番 B\n#k=2\n#検証\n#k=3\n", "k"), ["", "", "検証"])
         self.assertEqual([r for r in core.detect({"a.properties": "#本番\nk=1\n#検証\n#k=2\n".encode()}, A, P)], [])
+
+    def test_deploy(self):
+        self.assertEqual(self.guess("#本番用\nk=1\n#検証用\n#k=2\n#デプロイ用\n#k=3\n", "k"), ["本番", "検証", "デプロイ"])
+        self.assertEqual(self.guess("#拠点A デプロイ先\nk=1\n#拠点B デプロイ先\n#k=2\n", "k"), ["拠点A", "拠点B"])  # どの行にもある言葉は、印とみなさない
+
+        self.assertEqual(self.guess("#拠点A 本番\n#k=1\n#拠点A デプロイ\n#k=2\n", "k"), ["拠点A・本番", "拠点A・デプロイ"])
+        # 本番のデプロイと検証のデプロイに分かれていると、1 つの「デプロイ」では表せないので、デプロイの行とはみなさない
+        self.assertNotIn("デプロイ", "".join(self.guess("#本番\nk=1\n#検証\n#k=2\n#本番デプロイ\n#k=3\n#検証デプロイ\n#k=4\n", "k")))
 
     def test_unreadable(self):
         self.assertEqual(self.guess("#もも\nk=1\n#さくら\n#k=2\n", "k"), ["", ""])
@@ -362,6 +408,8 @@ class PlacesTest(Base):
             one, two = core.load_settings(p)["rules"]
         self.assertEqual((one["value"], one["backup"], two["backup"]), ("x/{番号}", "{番号}", None))
         self.assertEqual(core.rule_value(one, B_, "メイン"), "x/12")
+        self.assertEqual(core.rule_value(one, B_, "デプロイ"), "x/12")  # デプロイの値がない、前からの設定はメインと同じ
+        self.assertEqual(core.rule_value({**one, "deploy": "d/{番号}"}, B_, "デプロイ"), "d/12")
 
     def test_rename_and_remove(self):
         rows = [{"when": [{"place": "拠点A"}, {"place": "拠点B"}]}, {"when": [{"place": "拠点B"}]}]
@@ -373,7 +421,8 @@ class PlacesTest(Base):
 
 class OutputTest(unittest.TestCase):
     def setUp(self):
-        self.s = {**core.default_settings(), "places": P, "base_ear": r"C:\x\base.ear", "output_dir": r"C:\out"}
+        self.s = {**core.default_settings(), "places": P, "base_ear": r"C:\x\base.ear"}
+        put_all(self.s, r"C:\out")
         self.jobs = [("検証", "メイン", A), ("本番", "メイン", A), ("検証", "メイン", B_)]
 
     def path(self, i):
@@ -391,23 +440,24 @@ class OutputTest(unittest.TestCase):
         self.assertEqual(self.path(0), r"C:\out\検証\メイン\拠点A\base.ear")
         self.put(0, ' "D:/別/a/" ')
         self.assertEqual([self.path(i) for i in (0, 1)], [r"D:\別\a\base.ear", r"C:\out\本番\メイン\拠点A\base.ear"])
+        count = len(self.s["outputs"])
         self.put(0, r"E:\b")
-        self.assertEqual((self.path(0), len(self.s["outputs"])), (r"E:\b\base.ear", 1))
-        for back in (None, "c:/OUT/検証/メイン/拠点A"):
-            self.put(0, r"E:\b")
-            self.put(0, back)
-            self.assertEqual(self.s["outputs"], [])
+        self.assertEqual((self.path(0), len(self.s["outputs"])), (r"E:\b\base.ear", count))
+        self.put(0, "  ")  # 消すと、まだ決めていない状態に戻る
+        self.assertEqual((len(self.s["outputs"]), self.codes()), (count - 1, {0: "E72"}))
+        with self.assertRaises(core.ToolError):
+            self.path(0)
 
     def test_errors(self):
         self.assertEqual(self.codes(), {})
-        for bad in ("", "a", r"\a", r"C:a", r"D:\a\base.ear"):
+        for bad in ("a", r"\a", r"C:a", r"D:\a\base.ear"):
             self.put(0, bad)
             self.assertEqual(self.codes(), {0: "E81"}, bad)
         self.put(0, r"c:\OUT\本番\メイン\拠点A")
         self.assertEqual(self.codes(), {0: "E82", 1: "E82"})
         self.put(0, r"C:\x")
         self.assertEqual(self.codes(), {0: "E65"})
-        self.s["output_dir"] = ""
+        self.s["outputs"] = []
         self.put(0, r"D:\a")
         self.assertEqual(self.codes(), {1: "E72", 2: "E72"})
 
@@ -423,6 +473,20 @@ class OutputTest(unittest.TestCase):
             old = {k: v for k, v in self.s.items() if k != "outputs"}  # 出力先を個別に決められなかったころの設定
             core.save_settings(p, old)
             self.assertEqual(core.load_settings(p)["outputs"], [])
+
+
+    def test_old_folder(self):
+        """以前の「まとめて入れるフォルダ」は、同じ場所のまま、1 個ずつの出力先になる。"""
+        want = {self.path(i) for i in (1, 2)}
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "settings.json")
+            own = [{"env": "検証", "site": "メイン", "place": "拠点A", "dir": r"D:\a"}]
+            core.save_settings(p, {**self.s, "output_dir": "C:/out", "outputs": own})
+            self.s = core.load_settings(p)
+        self.assertNotIn("output_dir", self.s)
+        self.assertEqual(len(self.s["outputs"]), 36)
+        self.assertEqual((self.path(0), {self.path(i) for i in (1, 2)}), (r"D:\a\base.ear", want))
+        self.assertEqual(self.codes(), {})
 
 
 class DiffTest(Base):
@@ -456,18 +520,14 @@ class DiffTest(Base):
                 (some(("検証", "メイン", names)), "検証・メイン 全拠点"),
                 (some(("検証", "メイン", names[:2])), "検証・メイン 2 拠点"),
                 (some(("本番", "メイン", names[1:2])), "本番・メイン 拠点B"),
-                (some(("本番", "メイン", names), ("本番", "バックアップ", names)), "本番 全拠点"),
+                (some(*(("本番", s, names) for s in core.SITES)), "本番 全拠点"),
+                (some(("本番", "メイン", names), ("本番", "バックアップ", names)), "本番・メイン 全拠点、本番・バックアップ 全拠点"),
                 (some(("本番", "メイン", names), ("検証", "メイン", names[:1]), ("検証", "バックアップ", names[:2])), "本番 3 個、検証 3 個")):
             self.assertEqual(core.describe_jobs(names, picks), text)
 
-    def test_common_folder(self):
+    def test_clean_folder(self):
         self.assertEqual(core.clean_folder(' "C:\\a\\b\\" '), "C:\\a\\b")
         self.assertEqual(core.clean_folder("  "), "")
-        place = {"name": "拠点A", "code": "11"}
-        for folder, code in (("", "E72"), ("out", "E81"), ("C:\\x.ear", "E81"), ("C:\\out", None)):
-            s = {**core.default_settings(), "output_dir": folder, "base_ear": "C:\\base.ear"}
-            found = core.output_errors(s, [("検証", "メイン", place)])
-            self.assertEqual([e.code for e in found.values()], [code] if code else [])
 
 
 class FindTest(unittest.TestCase):
@@ -510,7 +570,7 @@ class SaveTest(Base):
             f = open(p, "rb")  # Windows では、開いている間は置き換えに失敗する
             threading.Timer(0.3, f.close).start()
             changed = core.default_settings()
-            changed["output_dir"] = "x"
+            changed["base_ear"] = "x"
             core.save_settings(p, changed)
             self.assertEqual(core.load_settings(p), changed)
             self.assertEqual(os.listdir(d), ["settings.json"])
@@ -525,7 +585,7 @@ class EarTest(Base):
         self.s = core.default_settings()
         self.s["places"] = copy.deepcopy(P)
         self.s["base_ear"] = os.path.join(tmp.name, "base.ear")
-        self.s["output_dir"] = os.path.join(tmp.name, "output")
+        put_all(self.s, os.path.join(tmp.name, "output"))
         with open(self.s["base_ear"], "wb") as f:
             f.write(self.data)
         self.s["rules"] = core.detect(self.files, A, P)
@@ -583,7 +643,7 @@ class EarTest(Base):
     def test_all_places(self):
         self.s["rules"] = [r for r in self.s["rules"] if not core.is_library(r["file"])]
         self.s["rules"].append({"file": C + "d.properties", "type": "prop", "target": "site.url",
-                                "value": "main-server", "backup": "backup-server"})
+                                "value": "main-server", "backup": "backup-server", "deploy": "deploy-server"})
         paths = set()
         for env in core.ENVS:
             for site in core.SITES:
@@ -596,8 +656,8 @@ class EarTest(Base):
                     self.assertIn("<port>8011</port>", f["sample.xml"])
                     self.assertEqual(active(f["b.properties"], "A"), [f"A={b['code']}"])
                     self.assertEqual(len(active(f["c.properties"])), 1 if b is LAST else 2)
-                    self.assertIn(("main" if site == "メイン" else "backup") + "-server", f["d.properties"])
-        self.assertEqual(len(paths), 24)
+                    self.assertIn({"メイン": "main", "バックアップ": "backup", "デプロイ": "deploy"}[site] + "-server", f["d.properties"])
+        self.assertEqual(len(paths), 36)
         self.assertEqual(core.read_bytes(self.s["base_ear"]), self.data)
 
     def test_same_as_base(self):

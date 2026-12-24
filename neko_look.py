@@ -27,7 +27,7 @@ PICKED = "#704c5b"  # なぞって選んだ文字の背景
 
 # アイコンの名前と、Windows のアイコン用の文字の番号
 ICONS = {
-    "add": 0xE710, "app": 0xE7B8, "auto": 0xE794, "back": 0xE72B, "close": 0xE711, "delete": 0xE74D,
+    "add": 0xE710, "app": 0xE7B8, "auto": 0xE794, "back": 0xE72B, "close": 0xE711, "copy": 0xE8C8, "delete": 0xE74D,
     "down": 0xE70D, "edit": 0xE70F, "export": 0xE898, "eye": 0xE7B3, "file": 0xE8A5, "folder": 0xE8B7,
     "import": 0xE896, "keep": 0xE738, "list": 0xE9D5, "movedown": 0xE74B, "moveup": 0xE74A, "next": 0xE76C, "ok": 0xE73E,
     "open": 0xE838, "place": 0xE819, "play": 0xE768, "prev": 0xE76B, "right": 0xE72A, "search": 0xE721, "all": 0xE8B3,

@@ -31,16 +31,18 @@ class Base(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.dir = tmp.name
+        self.keep = os.path.join(self.dir, "控え")
         self.settings = core.default_settings()
         self.settings["places"] = copy.deepcopy(make_sample.PLACES)
         self.settings["base_ear"] = os.path.join(self.dir, "base.ear")
-        self.settings["output_dir"] = os.path.join(self.dir, "out")
         with open(self.settings["base_ear"], "wb") as f:
             f.write(make_sample.build())
         files = core.config_files(make_sample.build())
         self.places = self.settings["places"]
         self.settings["rules"] = core.candidates(files, self.places[0], self.settings)
         self.jobs = [("検証", "メイン", b) for b in self.places[:3]]
+        for env, site, b in self.jobs:
+            core.set_folder(self.settings, b, env, site, os.path.join(self.dir, "out", b["name"]))
 
 
 class JobsTest(Base):
@@ -68,11 +70,12 @@ class JobsTest(Base):
     def test_create(self):
         steps = []
         jobs = ear_worker.Jobs(steps.append)
-        self.assertEqual(jobs.existing(self.settings, self.jobs), 0)
-        ok = jobs.create(self.settings, self.jobs)
+        self.assertEqual(jobs.existing(self.settings, self.jobs), [])
+        ok, changed, same = jobs.create(self.settings, self.jobs, self.keep)
+        self.assertEqual((changed, same), (0, 0))
         self.assertEqual((len(steps), sum(s[0] for s in steps)), (3, ok))
         self.assertGreater(ok, 0)
-        self.assertEqual(jobs.existing(self.settings, self.jobs), ok)
+        self.assertEqual(len(jobs.existing(self.settings, self.jobs)), ok)
         env, site, b = self.jobs[0]
         made = core.output_path(self.settings, b, env, site)
         self.assertEqual(core.compare(core.read_bytes(self.settings["base_ear"]), core.read_bytes(made)), [])
@@ -81,10 +84,10 @@ class JobsTest(Base):
         jobs, own = ear_worker.Jobs(lambda body: None), os.path.join(self.dir, "別")
         env, site, b = self.jobs[1]
         core.set_folder(self.settings, b, env, site, own)
-        self.assertEqual(jobs.create(self.settings, self.jobs[1:2]), 1)
+        self.assertEqual(jobs.create(self.settings, self.jobs[1:2], self.keep), (1, 0, 0))
         self.assertEqual(os.listdir(own), ["base.ear"])
-        self.assertFalse(os.path.exists(self.settings["output_dir"]))
-        self.assertEqual(jobs.existing(self.settings, self.jobs), 1)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "out")))
+        self.assertEqual(jobs.existing(self.settings, self.jobs), ["検証・メイン・拠点B"])
         env, site, b = self.jobs[0]
         core.set_folder(self.settings, b, env, site, own)
         with self.assertRaises(core.ToolError) as cm:
@@ -119,7 +122,7 @@ class EngineTest(Base):
         self.assertEqual((kind, code, text[:5]), ("error", "E70", "[E70]"))
         self.engine.start("none")
         self.assertEqual(self.get()[1][0], "E99")
-        self.engine.start("create", (copy.deepcopy(self.settings), self.jobs))
+        self.engine.start("create", (copy.deepcopy(self.settings), self.jobs, self.keep))
         self.assertEqual([self.get()[0] for _ in range(4)], ["step", "step", "step", "done"])
         self.assertEqual(self.engine.process.pid, pid)
 
