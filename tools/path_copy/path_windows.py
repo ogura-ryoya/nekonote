@@ -11,6 +11,7 @@ import winreg
 from ctypes import wintypes
 
 import path_core
+import path_folder
 from path_tip import PROC, Tip, WindowClass, use_real_pixels
 
 WATCH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "path_watch.pyw")
@@ -21,7 +22,7 @@ NAME = "NekonotePathCopy" + ("-" + hashlib.sha256(_TEST.encode()).hexdigest()[:1
 def _version():
     """裏で動く側のファイルの中身から作る目印。1 文字でも変われば、別の版になる。"""
     mark = hashlib.sha256()
-    for name in ("path_core.py", "path_tip.py", "path_windows.py", "path_watch.pyw"):
+    for name in ("path_core.py", "path_folder.py", "path_tip.py", "path_windows.py", "path_watch.pyw"):
         with open(os.path.join(os.path.dirname(WATCH), name), "rb") as f:
             mark.update(f.read())
     return mark.hexdigest()[:16]
@@ -36,6 +37,8 @@ TEXT = 13  # コピーした文字の種類
 WM_CLOSE, WM_DESTROY, WM_CLIPBOARDUPDATE, WM_TIMER = 0x10, 0x2, 0x31D, 0x113
 PROGRAM = "explorer.exe"  # このプログラムがコピーしたものだけを整える
 KEY_C, CTRL_SHIFT = 0x43, 0x2 | 0x4
+WITH, WITHOUT = (0x11, 0x10), (0x12, 0x5B, 0x5C)  # 一緒に押す Ctrl と Shift、押していたら別の操作になる Alt と Windows
+WM_INPUT, WM_FOLDER = 0xFF, 0x8001  # キーが押された知らせと、開いているフォルダがわかった知らせ
 WM_GETTEXT, WM_GETTEXTLENGTH, WM_COPYDATA = 0xD, 0xE, 0x4A
 REMOVE, CLEAR, COPY, ORDER = 1, 2, 3, 4  # 画面から裏のプログラムへの頼みごと
 OTHER = ["?"]  # 今コピーしているものが、ここで整えたものではない
@@ -68,6 +71,10 @@ _define(user, "KillTimer", wintypes.BOOL, H, P)
 _define(user, "RegisterHotKey", wintypes.BOOL, H, ctypes.c_int, U, U)
 _define(user, "UnregisterHotKey", wintypes.BOOL, H, ctypes.c_int)
 _define(user, "GetAsyncKeyState", ctypes.c_short, ctypes.c_int)
+_define(user, "RegisterRawInputDevices", wintypes.BOOL, P, U, U)
+_define(user, "GetRawInputData", U, P, U, P, P, U)
+_define(user, "GetClipboardSequenceNumber", wintypes.DWORD)
+_define(user, "PostMessageW", wintypes.BOOL, H, U, wintypes.WPARAM, wintypes.LPARAM)
 _define(user, "GetMessageW", ctypes.c_int, P, H, U, U)
 _define(user, "PeekMessageW", wintypes.BOOL, P, H, U, U, U)
 _define(user, "DispatchMessageW", ctypes.c_ssize_t, P)
@@ -84,6 +91,16 @@ _define(kernel, "GetModuleHandleW", P, wintypes.LPCWSTR)
 
 class _Data(ctypes.Structure):
     _fields_ = [("kind", ctypes.c_size_t), ("size", wintypes.DWORD), ("at", P)]
+
+
+class _Device(ctypes.Structure):
+    _fields_ = [("page", wintypes.USHORT), ("usage", wintypes.USHORT), ("flags", wintypes.DWORD), ("window", H)]
+
+
+class _Key(ctypes.Structure):
+    _fields_ = [("kind", wintypes.DWORD), ("size", wintypes.DWORD), ("device", P), ("w", P),
+                ("scan", wintypes.USHORT), ("up", wintypes.USHORT), ("space", wintypes.USHORT), ("key", wintypes.USHORT),
+                ("message", U), ("extra", wintypes.ULONG)]
 
 
 # ---------------------------------------------------------------- コピーした中身
@@ -183,6 +200,23 @@ def held():
     return user.GetAsyncKeyState(KEY_C) < 0
 
 
+def _hear_keys(window):
+    """キーが押されたら、window に知らせてもらう。横取りはしないので、ほかのソフトの動きは変わらない。"""
+    return user.RegisterRawInputDevices(ctypes.byref(_Device(1, 6, 0x100, window)), 1, ctypes.sizeof(_Device))
+
+
+def _c_key(l):
+    """届いた知らせが C のキーなら、押したとき True、離したとき False。ほかのキーは見ずに None。"""
+    key, size = _Key(), U(ctypes.sizeof(_Key))
+    if user.GetRawInputData(l, 0x10000003, ctypes.byref(key), ctypes.byref(size), 24) != ctypes.sizeof(_Key) or key.key != KEY_C:
+        return None
+    return not key.up & 1
+
+
+def _only_ctrl_shift():
+    return all(user.GetAsyncKeyState(k) < 0 for k in WITH) and not any(user.GetAsyncKeyState(k) < 0 for k in WITHOUT)
+
+
 # ---------------------------------------------------------------- 裏で動くプログラム
 
 class Watcher:
@@ -192,6 +226,8 @@ class Watcher:
         self.window, self.collector, self.tell = window, collector, tell
         self.listening = False
         self.placed = []  # 今コピーしているもの。まだわからないときは空
+        self.down = False  # C のキーを押したままか。押し続けている間の繰り返しを数えない
+        self.asking = None  # 開いているフォルダを聞いているスレッド
 
     def _place(self, paths):
         _write(path_core.arrange(paths))
@@ -211,6 +247,43 @@ class Watcher:
         except OSError:  # 差し替えられなければ、Windows の元の形のまま貼れる
             self.collector.copied(None, False, 0)
             self.placed = OTHER
+        self._listen(self.collector.pressing)
+
+    def key(self, down):
+        """C のキーが動いたときに呼ぶ。エクスプローラーで Ctrl+Shift+C を押していたら、開いているフォルダを聞き始める。
+
+        何も選んでいないと、エクスプローラーは何もコピーしないので、キーで気づく。
+        聞く間も窓が返事をできるように、別のスレッドで聞く。待ち合うと、エクスプローラーまで止めてしまう。
+        """
+        if down is None:
+            return
+        first, self.down = down and not self.down, down
+        if not first or self.asking and self.asking.is_alive() or not _only_ctrl_shift():
+            return
+        window = path_folder.in_front()
+        if window:
+            self.asking = threading.Thread(target=self._ask_folder, daemon=True,
+                                           args=(window, user.GetClipboardSequenceNumber(), time.monotonic()))
+            self.asking.start()
+
+    def _ask_folder(self, window, number, since):
+        path = path_folder.opened(window)
+        if path:
+            self.found = path, number, since
+            user.PostMessageW(self.window, WM_FOLDER, 0, 0)
+
+    def folder(self):
+        """何も選んでいなくて、開いているフォルダがわかったときに呼ぶ。選んでコピーしたときと同じに扱う。"""
+        path, number, since = self.found
+        try:
+            with _clipboard(self.window):
+                if user.GetClipboardSequenceNumber() != number:  # 聞いている間に、ほかのものがコピーされた
+                    return
+                new = self.collector.copied(f'"{path}"', held(), since)
+                if new is not None:
+                    self._place(new)
+        except OSError:  # 置けなければ、元のコピーを残す
+            self.collector.copied(None, False, 0)
         self._listen(self.collector.pressing)
 
     def check(self):
@@ -298,6 +371,11 @@ def watch():
         if message == WM_TIMER:
             watcher.check()
             return 0
+        if message == WM_INPUT:
+            watcher.key(_c_key(l))
+        if message == WM_FOLDER:
+            watcher.folder()
+            return 0
         if message == WM_DESTROY:
             user.PostQuitMessage(0)
             return 0
@@ -313,7 +391,7 @@ def watch():
     for name, answer in answers:
         user.RegisterClassW(ctypes.byref(WindowClass(proc=answer, module=module, name=NAME + name)))
         user.CreateWindowExW(0, NAME + name, "", 0, 0, 0, 0, 0, MESSAGE_ONLY, None, module, None)
-    if not window or not user.AddClipboardFormatListener(window):
+    if not window or not user.AddClipboardFormatListener(window) or not _hear_keys(window):
         raise ctypes.WinError(ctypes.get_last_error())
     message = wintypes.MSG()
     while user.GetMessageW(ctypes.byref(message), None, 0, 0) > 0:

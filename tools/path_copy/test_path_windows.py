@@ -92,6 +92,58 @@ class Test(unittest.TestCase):
         self.assertEqual(self.watcher.placed, windows.OTHER)  # 中身は伝えない
         self.assertEqual(self.copy(2, path, busy=True), [])
 
+    def press(self, *downs, front=5, path="C:\\仮", keys=True, others=False, busy=False):
+        """C のキーを動かし、コピーに置いた文字を返す。others は、聞いている間にほかのものがコピーされたか。"""
+        numbers = iter([1, 2 if others else 1])
+        clipboard = mock.MagicMock(side_effect=OSError if busy else None)
+        with (mock.patch.multiple(windows, _clipboard=clipboard, held=lambda: False, _only_ctrl_shift=lambda: keys, _write=mock.DEFAULT) as fake,
+              mock.patch.multiple(windows.path_folder, in_front=lambda: front, opened=lambda w: path),
+              mock.patch.multiple(windows.user, GetClipboardSequenceNumber=lambda: next(numbers), PostMessageW=mock.DEFAULT) as sent):
+            for down in downs:
+                self.watcher.key(down)
+                if self.watcher.asking:
+                    self.watcher.asking.join(5)
+            for _ in sent["PostMessageW"].call_args_list:
+                self.watcher.folder()
+            return [c.args[0] for c in fake["_write"].call_args_list]
+
+    def test_folder(self):
+        """何も選んでいないとき、開いているフォルダを置くこと。それ以外では、コピーの中身を変えないこと。"""
+        self.watcher = windows.Watcher(1, core.Collector(), None)
+        self.watcher.collector.mark = lambda paths: [p + "\\" for p in paths]
+        self.watcher._listen = lambda on: None
+        self.assertEqual(self.press(None, True, True, True, False), ["C:\\仮\\"])  # 押し続けても 1 回
+        self.assertEqual(self.watcher.placed, ["C:\\仮\\"])
+        self.assertEqual(self.press(True, False, path=None), [])  # 選んでいる、パスがない
+        self.assertEqual(self.press(True, False, front=None), [])  # ほかのソフト、文字の入力中
+        self.assertEqual(self.press(True, False, keys=False), [])
+        self.assertEqual(self.press(True, False, others=True), [])
+        self.assertEqual(self.press(True, False, busy=True), [])
+
+    def test_folder_hold(self):
+        """長押しすると、まとめたものに足し、もう一度で外すこと。"""
+        collector = core.Collector()
+        collector.mark = lambda paths: [p + "\\" for p in paths]
+        for kept in (["C:\\仮\\"], []):
+            collector.copied('"C:\\仮"', True, 0)
+            found = collector.check(True, core.HOLD)
+            self.assertEqual(found, kept)
+            collector.keep(found)
+            collector.check(False, 1)
+
+    def test_in_front(self):
+        """エクスプローラーの一覧を使っているときだけ、働くこと。"""
+        folder = windows.path_folder
+        for front, focus, answer in ((folder.EXPLORER, "DirectUIHWND", 1), (folder.EXPLORER, "Edit", None),
+                                     ("Progman", "SysListView32", None), ("Other", "DirectUIHWND", None)):
+            def look(thread, info):
+                info._obj.focus = 2
+                return 1
+
+            with (mock.patch.object(folder, "_class", {1: front, 2: focus}.get),
+                  mock.patch.multiple(folder.user, GetForegroundWindow=lambda: 1, GetWindowThreadProcessId=lambda w, p: 0, GetGUIThreadInfo=look)):
+                self.assertEqual(folder.in_front(), answer)
+
     def test_asked(self):
         a, b, c = "C:\\仮\\a.txt", "C:\\仮\\b.txt", "C:\\仮\\c.txt"
         watcher = windows.Watcher(1, core.Collector(), None)
